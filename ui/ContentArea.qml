@@ -204,28 +204,60 @@ Rectangle {
             padding: 0
             onUrlClicked: (url, element) => contentArea.urlClicked(url, element)
         }
+
+        // Swipe up/down turns one page (no continuous follow, so e-ink gets a
+        // single repaint). Works with finger touch and the pen (mouse events).
+        DragHandler {
+            id: pageSwipeHandler
+            target: null
+            xAxis.enabled: false
+            dragThreshold: 30
+            property real lastY: 0
+            onActiveChanged: {
+                if (active) {
+                    lastY = 0
+                } else {
+                    if (Math.abs(lastY) >= 60) {
+                        contentArea.scrollByPage(lastY < 0 ? 1 : -1)
+                    }
+                    lastY = 0
+                }
+            }
+            onTranslationChanged: {
+                if (active) {
+                    lastY = translation.y
+                }
+            }
+        }
     }
 
     // Left tap zone for the previous page, sized to the outer margin so it
-    // never covers page content or links.
-    MouseArea {
+    // never covers page content or links. TapHandler accepts both finger
+    // touch and pen (mouse) input.
+    Item {
         id: leftTapZone
         anchors.left: parent.left
         anchors.top: parent.top
         anchors.bottom: parent.bottom
         width: Math.max(40, Math.round(globalPadding * scaleFactor))
         visible: !showSettingsPage && !showBookmarksPage
-        onClicked: scrollByPage(-1)
+
+        TapHandler {
+            onTapped: contentArea.scrollByPage(-1)
+        }
     }
 
     // Right tap zone for the next page.
-    MouseArea {
+    Item {
         id: rightTapZone
         anchors.right: parent.right
         anchors.top: parent.top
         anchors.bottom: parent.bottom
         width: Math.max(40, Math.round(globalPadding * scaleFactor))
         visible: !showSettingsPage && !showBookmarksPage
-        onClicked: scrollByPage(1)
+
+        TapHandler {
+            onTapped: contentArea.scrollByPage(1)
+        }
     }
 }
