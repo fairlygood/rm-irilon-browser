@@ -141,9 +141,7 @@ Rectangle {
     signal listAssociationsRequested()
     signal saveSettingsRequested(var settings)
     signal deleteBookmarkRequested(string url)
-    signal knownHostsListRequested()
-    signal forgetKnownHostRequested(string host)
-    signal unbypassHostRequested(string host)
+    signal pageInfoRequested()
 
     function unloading() {
     }
@@ -152,10 +150,6 @@ Rectangle {
         currentPageContent = content
         // Explicitly update the ContentArea's content
         contentArea.updateContent(content, plainText === true)
-    }
-
-    function updateKnownHosts(hosts) {
-        contentArea.updateKnownHosts(hosts)
     }
 
     function appendInlineImage(inlineContent, insertAfterElement, imageUrl) {
@@ -222,6 +216,7 @@ Rectangle {
             onNavigateHome: browserWindow.navigateHome()
             onShowSettings: browserWindow.showSettings()
             onShowBookmarks: browserWindow.showBookmarks()
+            onShowPageInfo: browserWindow.pageInfoRequested()
             onToggleBookmark: browserWindow.toggleBookmark()
             onRefreshPage: browserWindow.refreshPage()
         }
@@ -286,9 +281,6 @@ Rectangle {
                 // Send settings to backend
                 endpoint.sendMessage(702, JSON.stringify(settings)) // SETTINGS_SAVE
             }
-            onKnownHostListRequested: { knownHostsListRequested() }
-            onKnownHostForgetRequested: (host) => { forgetKnownHostRequested(host) }
-            onHostUnbypassRequested: (host) => { unbypassHostRequested(host) }
         }
 
         // Connect URLBar showUrlInput to modal

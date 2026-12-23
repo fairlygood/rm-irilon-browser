@@ -258,6 +258,22 @@ Rectangle {
         saveSession()
     }
 
+    // Page info for the current page: URL, host, pinned fingerprint, bypass.
+    function openPageInfo() {
+        var url = currentUrl || lastShownUrl || ""
+        pageInfoDialog.pageUrl = url
+        pageInfoDialog.host = ""
+        pageInfoDialog.fingerprint = ""
+        pageInfoDialog.bypassed = false
+        pageInfoDialog.visible = true
+        endpoint.sendMessage(619, JSON.stringify({"url": url})) // PAGE_INFO_GET
+    }
+
+    function refreshPageInfo() {
+        if (!pageInfoDialog.visible) return
+        endpoint.sendMessage(619, JSON.stringify({"url": pageInfoDialog.pageUrl})) // PAGE_INFO_GET
+    }
+
     AppLoad {
         id: endpoint
         applicationID: "gemini-browser"
@@ -321,6 +337,7 @@ Rectangle {
                                                         // Load the homepage only once both settings and the
                             // saved session have answered (see maybeLoadHomepage).
                             maybeLoadHomepage()
+                            refreshPageInfo()
                         }
                     } catch (e) {
                         console.warn("irilon: message handler error: " + e)
@@ -405,8 +422,16 @@ Rectangle {
                         maybeLoadHomepage()
                     }
                 } else if (type === 616) {  // KNOWN_HOSTS_RESPONSE
-                    var known = JSON.parse(contents)
-                    browserWindow.updateKnownHosts((known && known.hosts) || {})
+                    // Reply to a forget request; refresh the open page info dialog
+                    refreshPageInfo()
+                } else if (type === 620) {  // PAGE_INFO_RESPONSE
+                    var info = JSON.parse(contents)
+                    if (info && info.success) {
+                        pageInfoDialog.pageUrl = info.url || pageInfoDialog.pageUrl
+                        pageInfoDialog.host = info.host || ""
+                        pageInfoDialog.fingerprint = info.fingerprint || ""
+                        pageInfoDialog.bypassed = info.bypassed === true
+                    }
                 } else if (type === 610) {  // CERTIFICATE_EXPIRED
                     var response = JSON.parse(contents)
                     var expiredPage = (response && response.url) || lastShownUrl || ""
@@ -497,17 +522,6 @@ Rectangle {
             endpoint.sendMessage(702, JSON.stringify(settings)) // SETTINGS_SAVE
         }
 
-        onKnownHostsListRequested: {
-            endpoint.sendMessage(615, "{}") // KNOWN_HOSTS_LIST
-        }
-
-        onForgetKnownHostRequested: (host) => {
-            endpoint.sendMessage(617, host) // KNOWN_HOST_FORGET
-        }
-
-        onUnbypassHostRequested: (host) => {
-            endpoint.sendMessage(618, host) // BYPASS_REMOVE
-        }
 
         onToggleBookmark: {
             // Handle toggle bookmark
@@ -568,6 +582,10 @@ Rectangle {
         onHttpLinkBlocked: (url) => {
             // Explain that http(s) needs a configured proxy instead of navigating
             httpLinkDialog.visible = true
+        }
+
+        onPageInfoRequested: {
+            mainWindow.openPageInfo()
         }
     }
 
@@ -655,6 +673,20 @@ Rectangle {
             if (url) {
                 mainWindow.navigate(url, "new")
             }
+        }
+    }
+
+    // Page info dialog (current URL, pinned certificate fingerprint, bypass)
+    PageInfoDialog {
+        id: pageInfoDialog
+        scaleFactor: parent.scaleFactor
+        visible: false
+
+        onForgetCertificate: (host) => {
+            endpoint.sendMessage(617, host) // KNOWN_HOST_FORGET
+        }
+        onRemoveBypass: (host) => {
+            endpoint.sendMessage(618, host) // BYPASS_REMOVE
         }
     }
 

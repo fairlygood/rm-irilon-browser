@@ -28,7 +28,7 @@ Rectangle {
     // Semi-transparent background
     Rectangle {
         anchors.fill: parent
-        color: "#80000000"
+        color: "transparent"  // no dimming (e-ink ghosting)
     }
 
     // Modal dialog centered

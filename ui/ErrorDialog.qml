@@ -24,7 +24,7 @@ Rectangle {
     // Semi-transparent background
     Rectangle {
         anchors.fill: parent
-        color: "#80000000"
+        color: "transparent"  // no dimming (e-ink ghosting)
     }
 
     // Modal dialog centered
@@ -32,7 +32,7 @@ Rectangle {
         id: dialogRect
         z: 1
         width: Math.min(parent.width * 0.8, 400 * scaleFactor)
-        height: 180 * scaleFactor
+        height: dialogLayout.implicitHeight + Math.round(40 * scaleFactor)
         x: (parent.width - width) / 2
         y: (parent.height - height) / 2
         color: "#ffffff"
@@ -41,9 +41,13 @@ Rectangle {
         radius: 8 * scaleFactor
 
         ColumnLayout {
-            anchors.fill: parent
-            anchors.margins: Math.round(20 * scaleFactor)
-            spacing: Math.round(15 * scaleFactor)
+            id: dialogLayout
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.leftMargin: Math.round(20 * scaleFactor)
+            anchors.rightMargin: Math.round(20 * scaleFactor)
+            anchors.topMargin: Math.round(20 * scaleFactor)
 
             Text {
                 Layout.fillWidth: true

@@ -14,6 +14,7 @@
         <file>ui/HomepageNotSetDialog.qml</file>
         <file>ui/CertificateExpiredDialog.qml</file>
         <file>ui/CertificateChangedDialog.qml</file>
+        <file>ui/PageInfoDialog.qml</file>
         <file>ui/ErrorDialog.qml</file>
         <file>ui/URLInputModal.qml</file>
         <file>ui/GeminiBaseElement.qml</file>
@@ -28,6 +29,7 @@
         <file>ui/GeminiInlineImage.qml</file>
         <file>ui/ContentRenderer.qml</file>
         <file>ui/settings.svg</file>
+        <file>ui/info.svg</file>
         <file>ui/bookmark.svg</file>
         <file>ui/bookmark-check.svg</file>
         <file>ui/home.svg</file>

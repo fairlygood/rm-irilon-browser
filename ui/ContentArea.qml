@@ -26,11 +26,6 @@ Rectangle {
     signal associationListRequested()
     signal saveSettingsRequested(var settings)
     signal deleteBookmarkRequested(string url)
-    // Distinct names from BrowserWindow's signals: a handler on a signal may
-    // not call a same-named signal on itself (that recurses).
-    signal knownHostListRequested()
-    signal knownHostForgetRequested(string host)
-    signal hostUnbypassRequested(string host)
 
     function unloading() {
     }
@@ -86,7 +81,6 @@ Rectangle {
             settingsPage.proxyPort = settings.proxyPort !== undefined ? settings.proxyPort : 0
             // Update the UI fields with the new settings
             settingsPage.updateSettingsFields(settings)
-            settingsPage.updateBypassed(settings.bypassedUrls || [])
         }
     }
 
@@ -99,12 +93,6 @@ Rectangle {
     function updateCertificateAssociations(assocs) {
         if (settingsPage) {
             settingsPage.updateAssociations(assocs)
-        }
-    }
-
-    function updateKnownHosts(hosts) {
-        if (settingsPage) {
-            settingsPage.updateKnownHosts(hosts || {})
         }
     }
 
@@ -140,15 +128,6 @@ Rectangle {
         }
         onRequestAssociationList: {
             associationListRequested()
-        }
-        onRequestKnownHosts: {
-            knownHostListRequested()
-        }
-        onForgetKnownHost: (host) => {
-            knownHostForgetRequested(host)
-        }
-        onUnbypassHost: (host) => {
-            hostUnbypassRequested(host)
         }
     }
 

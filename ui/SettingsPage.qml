@@ -16,13 +16,9 @@ Rectangle {
     property string currentTab: "general"  // Default tab
     property var certificates: []
     property var certificateAssociations: ({})
-    property var knownHosts: ({})
-    property var bypassedUrls: []
 
     ListModel { id: certificateModel }
     ListModel { id: associationModel }
-    ListModel { id: knownHostModel }
-    ListModel { id: bypassModel }
 
     onCertificatesChanged: populateCertificateList()
 
@@ -35,9 +31,6 @@ Rectangle {
     signal deleteAssociation(string domain)
     signal requestCertificateList()
     signal requestAssociationList()
-    signal requestKnownHosts()
-    signal forgetKnownHost(string host)
-    signal unbypassHost(string host)
     signal saveSettings(var settings)
 
     function unloading() {
@@ -112,29 +105,6 @@ Rectangle {
                     "certId": String(certificateAssociations[domain] || "")
                 })
             }
-        }
-    }
-
-    // Populate TOFU trusted-host list model
-    function updateKnownHosts(hosts) {
-        knownHosts = hosts || ({})
-        knownHostModel.clear()
-        for (var host in knownHosts) {
-            if (knownHosts.hasOwnProperty(host)) {
-                knownHostModel.append({
-                    "host": host,
-                    "fingerprint": String(knownHosts[host] || "")
-                })
-            }
-        }
-    }
-
-    // Populate certificate bypass list model
-    function updateBypassed(urls) {
-        bypassedUrls = urls || []
-        bypassModel.clear()
-        for (var i = 0; i < bypassedUrls.length; i++) {
-            bypassModel.append({ "host": String(bypassedUrls[i] || "") })
         }
     }
 
@@ -236,7 +206,6 @@ Rectangle {
                             
                         requestCertificateList()
                         requestAssociationList()
-                        requestKnownHosts()
                     }
                 }
 
@@ -799,132 +768,6 @@ Rectangle {
                                             text: "Delete"
                                             font.pixelSize: Math.round(10 * settingsPage.scaleFactor)
                                             onClicked: settingsPage.deleteAssociation(model.domain)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Gap
-                        Rectangle {
-                            width: parent.width
-                            height: scaleFactor
-                            color: "#000000"
-                        }
-
-                        // Trusted (pinned) server certificates section
-                        Text {
-                            text: "Trusted Servers (TOFU)"
-                            font.family: "Maple Mono"
-                            font.pixelSize: Math.round(14 * scaleFactor)
-                            font.bold: true
-                        }
-
-                        Column {
-                            id: knownHostsList
-                            width: parent.width
-                            spacing: 5 * scaleFactor
-
-                            Text {
-                                visible: knownHostModel.count === 0
-                                text: "No pinned server certificates yet"
-                                font.family: "Maple Mono"
-                                font.pixelSize: Math.round(12 * scaleFactor)
-                                color: "#666666"
-                            }
-
-                            Repeater {
-                                model: knownHostModel
-                                delegate: Rectangle {
-                                    width: parent ? parent.width : 0
-                                    height: 40 * settingsPage.scaleFactor
-                                    color: "#f9f9f9"
-                                    border.color: "#000000"
-                                    border.width: 2
-                                    Row {
-                                        anchors.fill: parent
-                                        anchors.margins: 10 * settingsPage.scaleFactor
-                                        spacing: 10 * settingsPage.scaleFactor
-                                        Text {
-                                            width: parent.width * 0.45
-                                            elide: Text.ElideRight
-                                            text: model.host
-                                            font.family: "Maple Mono"
-                                            font.pixelSize: Math.round(12 * settingsPage.scaleFactor)
-                                        }
-                                        Text {
-                                            width: parent.width * 0.35
-                                            elide: Text.ElideRight
-                                            text: model.fingerprint ? (model.fingerprint.substring(0, 16) + "...") : ""
-                                            font.family: "Maple Mono"
-                                            font.pixelSize: Math.round(12 * settingsPage.scaleFactor)
-                                            color: "#666666"
-                                        }
-                                        Button {
-                                            width: 90 * settingsPage.scaleFactor
-                                            height: 30 * settingsPage.scaleFactor
-                                            text: "Forget"
-                                            font.pixelSize: Math.round(10 * settingsPage.scaleFactor)
-                                            onClicked: settingsPage.forgetKnownHost(model.host)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Gap
-                        Rectangle {
-                            width: parent.width
-                            height: scaleFactor
-                            color: "#000000"
-                        }
-
-                        // Certificate bypass list section
-                        Text {
-                            text: "Certificate Bypasses"
-                            font.family: "Maple Mono"
-                            font.pixelSize: Math.round(14 * scaleFactor)
-                            font.bold: true
-                        }
-
-                        Column {
-                            id: bypassList
-                            width: parent.width
-                            spacing: 5 * scaleFactor
-
-                            Text {
-                                visible: bypassModel.count === 0
-                                text: "No certificate bypasses"
-                                font.family: "Maple Mono"
-                                font.pixelSize: Math.round(12 * scaleFactor)
-                                color: "#666666"
-                            }
-
-                            Repeater {
-                                model: bypassModel
-                                delegate: Rectangle {
-                                    width: parent ? parent.width : 0
-                                    height: 40 * settingsPage.scaleFactor
-                                    color: "#f9f9f9"
-                                    border.color: "#000000"
-                                    border.width: 2
-                                    Row {
-                                        anchors.fill: parent
-                                        anchors.margins: 10 * settingsPage.scaleFactor
-                                        spacing: 10 * settingsPage.scaleFactor
-                                        Text {
-                                            width: parent.width * 0.7
-                                            elide: Text.ElideRight
-                                            text: model.host
-                                            font.family: "Maple Mono"
-                                            font.pixelSize: Math.round(12 * settingsPage.scaleFactor)
-                                        }
-                                        Button {
-                                            width: 110 * settingsPage.scaleFactor
-                                            height: 30 * settingsPage.scaleFactor
-                                            text: "Remove"
-                                            font.pixelSize: Math.round(10 * settingsPage.scaleFactor)
-                                            onClicked: settingsPage.unbypassHost(model.host)
                                         }
                                     }
                                 }

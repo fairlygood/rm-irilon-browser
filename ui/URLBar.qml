@@ -33,6 +33,7 @@ Rectangle {
     signal refreshPage()
     signal showBookmarks()
     signal showUrlInput()
+    signal showPageInfo()
 
     function unloading() {
     }
@@ -132,6 +133,29 @@ Rectangle {
                 onClicked: {
                     showUrlInput()
                 }
+            }
+        }
+
+        // Page info button (current URL, certificate fingerprint, bypass state)
+        Button {
+            Layout.preferredWidth: 36 * scaleFactor
+            Layout.preferredHeight: 36 * scaleFactor
+            Layout.alignment: Qt.AlignVCenter
+            padding: 8 * scaleFactor
+            background: Rectangle {
+                color: "#ffffff"
+                border.color: "#000000"
+                border.width: 2
+                radius: 4
+            }
+            onClicked: showPageInfo()
+            contentItem: Image {
+                anchors.centerIn: parent
+                width: 16 * scaleFactor
+                height: 16 * scaleFactor
+                source: "qrc:/ui/info.svg"
+                fillMode: Image.PreserveAspectFit
+                opacity: 0.7
             }
         }
 

@@ -69,6 +69,8 @@ const (
 	KNOWN_HOSTS_RESPONSE = 616 // Backend sends {hosts: {host: fingerprint}}
 	KNOWN_HOST_FORGET    = 617 // Frontend forgets a pinned host's fingerprint
 	BYPASS_REMOVE        = 618 // Frontend removes a host from the certificate bypass list
+	PAGE_INFO_GET        = 619 // Frontend requests info about the current page (host, pinned fingerprint)
+	PAGE_INFO_RESPONSE   = 620 // Backend sends page info
 
 	// Settings message types
 	SETTINGS_GET      = 701 // Frontend requests current settings
@@ -1197,6 +1199,8 @@ func (b *GeminiBackend) HandleMessage(replier *BackendReplier, message Message) 
 		b.handleForgetKnownHost(replier, message.Content)
 	case BYPASS_REMOVE:
 		b.handleRemoveBypass(replier, message.Content)
+	case PAGE_INFO_GET:
+		b.handlePageInfo(replier, message.Content)
 	case SESSION_GET:
 		b.handleGetSession(replier)
 	case SESSION_SAVE:
@@ -2094,6 +2098,44 @@ func (b *GeminiBackend) handleRemoveBypass(replier *BackendReplier, content stri
 		}
 	}
 	b.handleGetSettings(replier)
+}
+
+// handlePageInfo reports the current page's host, its pinned certificate
+// fingerprint (TOFU) and whether certificate validation is bypassed.
+func (b *GeminiBackend) handlePageInfo(replier *BackendReplier, content string) {
+	var req struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal([]byte(content), &req); err != nil {
+		return
+	}
+	host := hostnameOf(req.URL)
+	fingerprint := ""
+	if host != "" {
+		if fp, ok := b.knownHosts.List()[host]; ok {
+			fingerprint = fp
+		}
+	}
+	response := struct {
+		Success     bool   `json:"success"`
+		URL         string `json:"url"`
+		Host        string `json:"host"`
+		Fingerprint string `json:"fingerprint"`
+		Bypassed    bool   `json:"bypassed"`
+	}{
+		Success:     true,
+		URL:         req.URL,
+		Host:        host,
+		Fingerprint: fingerprint,
+		Bypassed:    b.isBypassedURL(req.URL),
+	}
+	data, err := json.Marshal(response)
+	if err != nil {
+		return
+	}
+	if err := replier.SendMessage(PAGE_INFO_RESPONSE, string(data)); err != nil {
+		logError("send page info: %v", err)
+	}
 }
 
 // maxResponseSize caps how much a Gemini server can make the backend read: the
