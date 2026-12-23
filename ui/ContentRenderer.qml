@@ -383,6 +383,7 @@ Item {
         try {
             parseAndDisplayGeminiContent(content)
         } catch (e) {
+            console.warn("irilon: content parse error: " + e)
         }
     }
 }

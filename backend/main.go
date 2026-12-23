@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -360,6 +361,11 @@ func userConfigPaths() (homeDir, configDir string, err error) {
 		return "", "", fmt.Errorf("failed to get user config directory: %v", err)
 	}
 	return homeDir, filepath.Join(base, "irilon"), nil
+}
+
+// logError writes a diagnostic line to stderr (captured by xochitl's / AppLoad's log).
+func logError(format string, args ...interface{}) {
+	fmt.Fprintf(os.Stderr, "irilon: "+format+"\n", args...)
 }
 
 // writeFileAtomic writes data to path through a temp file in the same
@@ -1307,6 +1313,7 @@ func (b *GeminiBackend) sendBookmarkResponse(replier *BackendReplier, response B
 
 	err = replier.SendMessage(BOOKMARK_RESPONSE, string(jsonResponse))
 	if err != nil {
+		logError("%v", err)
 	}
 }
 
@@ -1435,6 +1442,7 @@ func (b *GeminiBackend) handleRemoveCertificate(replier *BackendReplier, content
 
 	err = replier.SendMessage(CERTIFICATE_ASSOCIATIONS, string(jsonResponse))
 	if err != nil {
+		logError("%v", err)
 	}
 }
 
@@ -1529,6 +1537,7 @@ func (b *GeminiBackend) handleDisassociateDomain(replier *BackendReplier, conten
 
 	err = replier.SendMessage(CERTIFICATE_SELECT_RESPONSE, string(jsonResponse))
 	if err != nil {
+		logError("%v", err)
 	}
 }
 
@@ -1577,6 +1586,7 @@ func (b *GeminiBackend) handleCertificateSelectResponse(replier *BackendReplier,
 
 	err = replier.SendMessage(CERTIFICATE_SELECT_RESPONSE, string(jsonResponse))
 	if err != nil {
+		logError("%v", err)
 	}
 }
 
@@ -1589,6 +1599,7 @@ func (b *GeminiBackend) sendCertificateResponse(replier *BackendReplier, respons
 
 	err = replier.SendMessage(CERTIFICATE_RESPONSE, string(jsonResponse))
 	if err != nil {
+		logError("%v", err)
 	}
 }
 
@@ -1626,6 +1637,7 @@ func (b *GeminiBackend) handleListCertificateAssociations(replier *BackendReplie
 	// page reload that CERTIFICATE_SELECT_RESPONSE (607) triggers.
 	err = replier.SendMessage(CERTIFICATE_ASSOCIATIONS, string(jsonResponse))
 	if err != nil {
+		logError("%v", err)
 	}
 }
 
@@ -1705,6 +1717,7 @@ func (b *GeminiBackend) sendInputRequest(replier *BackendReplier, geminiURL, pro
 
 	err = replier.SendMessage(INPUT_REQUEST, string(jsonRequest))
 	if err != nil {
+		logError("%v", err)
 	}
 }
 
@@ -1828,6 +1841,7 @@ func (b *GeminiBackend) sendSettingsResponse(replier *BackendReplier, response S
 
 	err = replier.SendMessage(SETTINGS_RESPONSE, string(jsonResponse))
 	if err != nil {
+		logError("%v", err)
 	}
 }
 
@@ -1893,7 +1907,19 @@ func (b *GeminiBackend) sendCertificateChanged(replier *BackendReplier, url stri
 	if err != nil {
 		return
 	}
-	replier.SendMessage(CERTIFICATE_CHANGED, string(jsonResponse))
+	if err := replier.SendMessage(CERTIFICATE_CHANGED, string(jsonResponse)); err != nil {
+		logError("send certificate change: %v", err)
+	}
+}
+
+// geminiTargetHost returns the host:port to dial for a Gemini URL: the URL's
+// own port if present (and IPv6 literals bracketed), otherwise 1965.
+func geminiTargetHost(parsedURL *url.URL) string {
+	port := parsedURL.Port()
+	if port == "" {
+		port = "1965"
+	}
+	return net.JoinHostPort(parsedURL.Hostname(), port)
 }
 
 // maxResponseSize caps how much a Gemini server can make the backend read: the
@@ -1935,20 +1961,6 @@ func (b *GeminiBackend) fetchGeminiPageWithRedirectCount(replier *BackendReplier
 	if (parsedURL.Scheme == "http" || parsedURL.Scheme == "https") && !isProxyConfigured {
 		b.sendError(replier, geminiURL, "HTTP/HTTPS URLs require a proxy to be configured in Settings", gen)
 		return
-	}
-
-	// Special case for localhost testing
-	if parsedURL.Hostname() == "localhost" || parsedURL.Hostname() == "127.0.0.1" {
-		// For testing purposes, serve our local test file
-		if parsedURL.Path == "/test-links.gmi" {
-			content, err := os.ReadFile("test-links.gmi")
-			if err != nil {
-				b.sendError(replier, geminiURL, fmt.Sprintf("Failed to read test file: %v", err), gen)
-				return
-			}
-			b.sendResponse(replier, geminiURL, string(content), gen)
-			return
-		}
 	}
 
 	// Check if there's a certificate associated with this domain
@@ -1995,8 +2007,8 @@ func (b *GeminiBackend) fetchGeminiPageWithRedirectCount(replier *BackendReplier
 		// For HTTP/HTTPS URLs via proxy, we need to modify how the request is sent
 		// The proxy should receive the original URL as part of the request
 	} else {
-		// Direct connection for Gemini URLs or when no proxy is needed
-		targetHost = parsedURL.Host + ":1965"
+		// Direct connection for Gemini URLs or when no proxy is needed.
+		targetHost = geminiTargetHost(parsedURL)
 	}
 
 	// Establish connection
@@ -2167,6 +2179,7 @@ func (b *GeminiBackend) sendResponse(replier *BackendReplier, url, content strin
 
 	err = replier.SendMessage(GEMINI_RESPONSE, string(jsonResponse))
 	if err != nil {
+		logError("%v", err)
 	}
 }
 
@@ -2188,6 +2201,7 @@ func (b *GeminiBackend) sendError(replier *BackendReplier, url, errorMsg string,
 
 	err = replier.SendMessage(GEMINI_RESPONSE, string(jsonResponse))
 	if err != nil {
+		logError("%v", err)
 	}
 }
 
@@ -2209,6 +2223,7 @@ func (b *GeminiBackend) sendCertificateExpired(replier *BackendReplier, url, err
 
 	err = replier.SendMessage(CERTIFICATE_EXPIRED, string(jsonResponse))
 	if err != nil {
+		logError("%v", err)
 	}
 }
 
@@ -2351,24 +2366,100 @@ func (b *GeminiBackend) serveImageContent(replier *BackendReplier, geminiURL, mi
 	b.handleImageContent(replier, geminiURL, mimeType, nil, gen)
 }
 
-// handleImageContent processes binary image content by saving it to a temporary file
-// and sending a reference to the frontend
+// imageCacheDir returns the directory for cached inline images
+// (~/.cache/irilon/images). Images are stored under the SHA-256 of their URL,
+// so revisiting a page reuses the file instead of re-downloading it, and no
+// temp files are left behind in /tmp.
+func imageCacheDir() (string, error) {
+	base, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(base, "irilon", "images")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+// imageExtension maps an image MIME type to a file extension for the cache.
+func imageExtension(mimeType string) string {
+	base := strings.ToLower(strings.TrimSpace(strings.Split(mimeType, ";")[0]))
+	switch base {
+	case "image/png":
+		return ".png"
+	case "image/jpeg", "image/jpg":
+		return ".jpg"
+	case "image/gif":
+		return ".gif"
+	case "image/webp":
+		return ".webp"
+	case "image/svg+xml":
+		return ".svg"
+	case "image/bmp":
+		return ".bmp"
+	case "image/x-icon", "image/vnd.microsoft.icon":
+		return ".ico"
+	default:
+		return ".img"
+	}
+}
+
+// pruneImageCache deletes cached images older than maxAge and keeps at most
+// maxFiles entries (oldest removed first).
+func pruneImageCache(dir string, maxAge time.Duration, maxFiles int) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-maxAge)
+	type cachedFile struct {
+		name    string
+		modTime time.Time
+	}
+	var keep []cachedFile
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			os.Remove(filepath.Join(dir, e.Name()))
+			continue
+		}
+		keep = append(keep, cachedFile{name: e.Name(), modTime: info.ModTime()})
+	}
+	if len(keep) > maxFiles {
+		sort.Slice(keep, func(i, j int) bool { return keep[i].modTime.Before(keep[j].modTime) })
+		for _, f := range keep[:len(keep)-maxFiles] {
+			os.Remove(filepath.Join(dir, f.name))
+		}
+	}
+}
+
+// handleImageContent processes binary image content by writing it to the image
+// cache (keyed by URL) and sending the path to the frontend.
 func (b *GeminiBackend) handleImageContent(replier *BackendReplier, geminiURL, mimeType string, rawData []byte, gen uint64) {
 	if b.stale(gen) {
 		return
 	}
-	// Create a temporary file for the image
-	tmpFile, err := os.CreateTemp("", "gemini-image-*.tmp")
+	dir, err := imageCacheDir()
 	if err != nil {
-		b.sendImageError(replier, geminiURL, fmt.Sprintf("Failed to create temp file for image: %v", err), gen)
+		b.sendImageError(replier, geminiURL, fmt.Sprintf("Failed to create image cache directory: %v", err), gen)
 		return
 	}
-	defer tmpFile.Close()
+	sum := sha256.Sum256([]byte(geminiURL))
+	imagePath := filepath.Join(dir, fmt.Sprintf("%x%s", sum, imageExtension(mimeType)))
 
-	// Write the raw binary data straight to the file (no base64 round trip)
-	if len(rawData) > 0 {
-		if _, err := tmpFile.Write(rawData); err != nil {
-			os.Remove(tmpFile.Name()) // Clean up the temp file
+	// Reuse the cached file if the same URL was already fetched.
+	if info, err := os.Stat(imagePath); err == nil && info.Size() > 0 {
+		now := time.Now()
+		os.Chtimes(imagePath, now, now)
+	} else {
+		if err := writeFileAtomic(imagePath, rawData, 0600); err != nil {
 			b.sendImageError(replier, geminiURL, fmt.Sprintf("Failed to write image data: %v", err), gen)
 			return
 		}
@@ -2378,21 +2469,20 @@ func (b *GeminiBackend) handleImageContent(replier *BackendReplier, geminiURL, m
 	response := ImageResponse{
 		Success:   true,
 		URL:       geminiURL,
-		ImagePath: tmpFile.Name(),
+		ImagePath: imagePath,
 		MimeType:  mimeType,
 		IsInline:  true, // Mark as inline image response
 	}
 
 	jsonResponse, err := json.Marshal(response)
 	if err != nil {
-		os.Remove(tmpFile.Name()) // Clean up the temp file
 		b.sendImageError(replier, geminiURL, fmt.Sprintf("Failed to prepare image response: %v", err), gen)
 		return
 	}
 
 	err = replier.SendMessage(INLINE_IMAGE_RESPONSE, string(jsonResponse))
 	if err != nil {
-		os.Remove(tmpFile.Name()) // Clean up the temp file
+		logError("%v", err)
 	}
 }
 
@@ -2414,6 +2504,7 @@ func (b *GeminiBackend) sendImageError(replier *BackendReplier, url, errorMsg st
 
 	err = replier.SendMessage(GEMINI_RESPONSE, string(jsonResponse))
 	if err != nil {
+		logError("%v", err)
 	}
 }
 
@@ -2451,5 +2542,6 @@ func main() {
 
 	err = app.Run()
 	if err != nil {
+		logError("%v", err)
 	}
 }

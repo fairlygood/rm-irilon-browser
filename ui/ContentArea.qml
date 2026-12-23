@@ -175,6 +175,9 @@ Rectangle {
             content: contentArea.currentPageContent || "Welcome to the Gemini Browser!\n\nEnter a Gemini URL above to begin browsing."
             scaleFactor: contentArea.scaleFactor || 2.0
             textSize: contentArea.globalTextSize || 18
+            // The page padding comes from the Flickable's side margins below;
+            // elements must not add an inner gutter as well.
+            padding: 0
             onUrlClicked: (url, element) => contentArea.urlClicked(url, element)
         }
     }

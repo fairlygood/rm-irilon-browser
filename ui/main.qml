@@ -214,6 +214,7 @@ Rectangle {
                             }
                         }
                     } catch (e) {
+                        console.warn("irilon: message handler error: " + e)
                     }
                 } else if (type === 401) {  // INPUT_REQUEST
                     var request = JSON.parse(contents)
@@ -271,6 +272,7 @@ Rectangle {
                     certificateExpiredDialog.visible = true
                 }
             } catch (e) {
+                console.warn("irilon: message handler error: " + e)
             }
         }
     }
