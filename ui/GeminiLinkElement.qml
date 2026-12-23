@@ -32,7 +32,6 @@ Item {
         font.pixelSize: Math.round(textSize * scaleFactor)
         color: "#000000"
         wrapMode: Text.WordWrap
-        font.underline: true
 
         onTextChanged: {
         }
