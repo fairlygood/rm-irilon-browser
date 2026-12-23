@@ -7,7 +7,7 @@ tablets.
 
 ## Features
 
-- Gemini and Gopher/Gophers browsing, with search
+- Gemini and Gopher browsing
 - Bookmarks, history and offline page cache
 - Client certificates
 - Inline images
@@ -17,7 +17,6 @@ tablets.
 - A reMarkable tablet with [AppLoad](https://github.com/asivery/rm-appload) (and
   [xovi](https://github.com/asivery/xovi)). Paper Pro / Move / Pure (aarch64) and
   reMarkable 1 / 2 (armv7) builds are included.
-- Settings and certificates are kept under `~/.config/irilon/`.
 
 ## Install
 
