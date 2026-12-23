@@ -1,6 +1,7 @@
 import QtQuick 2.15
 import QtQuick.Controls 2.15
 import QtQuick.Layouts 1.15
+import xofm.libs.epaper 1.0 // xochitl's e-ink refresh-mode helper (stubbed on PC)
 
 Rectangle {
     id: contentArea
@@ -155,25 +156,35 @@ Rectangle {
     }
 
     // Main content area (shown when neither bookmarks nor settings page is visible).
-    // Interactive finger scrolling; StopAtBounds removes the rubber-band
-    // overscroll past the ends that reads badly on e-ink, and the flick is
-    // kept short/gentle to limit repaint ghosting.
-    Flickable {
-        id: mainContentFlick
+    // ScreenModeItem (xochitl's own QML type) selects the e-ink waveform for
+    // this area: Animation while scrolling for fast partial updates, Content
+    // once it stops for a full-quality repaint that clears ghosting.
+    ScreenModeItem {
+        id: contentMode
         anchors.fill: parent
         anchors.leftMargin: globalPadding * scaleFactor
         anchors.rightMargin: globalPadding * scaleFactor
         anchors.topMargin: globalPadding
         anchors.bottomMargin: globalPadding
         visible: !showSettingsPage && !showBookmarksPage
-        clip: true
-        interactive: true
-        flickableDirection: Flickable.VerticalFlick
-        boundsBehavior: Flickable.StopAtBounds
-        flickDeceleration: 2500
-        maximumFlickVelocity: 2500
-        contentWidth: width
-        contentHeight: contentRenderer.height
+        mode: (mainContentFlick.moving || mainContentFlick.flicking)
+              ? ScreenModeItem.Animation
+              : ScreenModeItem.Content
+
+        // Interactive finger scrolling; StopAtBounds removes the rubber-band
+        // overscroll past the ends that reads badly on e-ink, and the flick is
+        // kept short/gentle to limit repaint ghosting.
+        Flickable {
+            id: mainContentFlick
+            anchors.fill: parent
+            clip: true
+            interactive: true
+            flickableDirection: Flickable.VerticalFlick
+            boundsBehavior: Flickable.StopAtBounds
+            flickDeceleration: 2500
+            maximumFlickVelocity: 2500
+            contentWidth: width
+            contentHeight: contentRenderer.height
 
         ContentRenderer {
             id: contentRenderer
@@ -187,7 +198,7 @@ Rectangle {
             padding: 0
             onUrlClicked: (url, element) => contentArea.urlClicked(url, element)
         }
-
+        }
     }
 
     // Left tap zone for the previous page, sized to the outer margin so it
