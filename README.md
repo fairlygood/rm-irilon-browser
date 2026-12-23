@@ -2,7 +2,7 @@
 
 A lightweight browser for the Gemini protocol, designed for reMarkable tablets.
 
-![Screenshot](Screenshot.png)
+![Screenshot](docs/screenshot.png)
 
 ## Features
 
@@ -10,32 +10,33 @@ A lightweight browser for the Gemini protocol, designed for reMarkable tablets.
 - Client certificates
 - Inline images
 
-## Installation
+## Requirements
 
-Download from releases and copy the folder to your device in:
+- A reMarkable tablet with [AppLoad](https://github.com/asivery/rm-appload) (and
+  [xovi](https://github.com/asivery/xovi)). Paper Pro / Move / Pure (aarch64) and
+  reMarkable 1 / 2 (armv7) builds are included.
+- Settings and certificates are kept under `~/.config/irilon/` on the device.
+
+## Install
+
+Copy `manifest.json`, `icon.png`, `resources.rcc` and `backend/entry` into
+`/home/root/xovi/exthome/appload/irilon/` on the tablet, then **Reload** in the AppLoad menu.
+`./release.sh <version>` builds both architecture zips.
+
+## Building
+
+```sh
+./build.sh            # dist-pc/irilon (PC harness, appload-run)
+./build.sh arm64      # dist-arm64/irilon (Paper Pro, Move, Pure)
+./build.sh armv7      # dist-armv7/irilon (reMarkable 1 / 2)
+./release.sh <ver>    # both zips + sha512
+./run-pc.sh           # run in the PC harness
 ```
-~/xovi/exthome/appload/
-```
 
-### Prerequisites
+## Credits
 
-Requires a xovi and rm-appload installation.
+Icons by [Lucide](https://lucide.dev).
 
-https://github.com/asivery/rm-appload
-https://github.com/asivery/xovi
+## Licence
 
-I recommend installing these with the Vellum package manager:
-
-https://github.com/rmitchellscott/reManager
-
-## Building a release
-
-Building requires that you have the Go & QT development environments installed. Install the appload emulator to test locally. The local build script assumes that you have an `rm-appload` folder containing a local appload installation.
-
-```bash
-# Local build (for testing with appload emulator)
-./build.sh 1
-
-# Device build (for deployment)
-./build.sh [2/3]
-```
+MIT — see `LICENSE`.
