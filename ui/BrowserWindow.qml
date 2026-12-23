@@ -62,7 +62,8 @@ Rectangle {
         }
 
         // If it's already an absolute URL, return as-is
-        if (url.startsWith("gemini://") || url.startsWith("http://") || url.startsWith("https://")) {
+        if (url.startsWith("gemini://") || url.startsWith("gopher://") || url.startsWith("gophers://") ||
+            url.startsWith("http://") || url.startsWith("https://")) {
             return url;
         }
 

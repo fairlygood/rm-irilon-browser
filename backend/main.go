@@ -1658,7 +1658,16 @@ func (b *GeminiBackend) handleInputResponse(replier *BackendReplier, content str
 		return
 	}
 
-	inputURL, err := buildGeminiInputURL(resp.URL, resp.Input)
+	lowerURL := strings.ToLower(resp.URL)
+	var inputURL string
+	var err error
+	if strings.HasPrefix(lowerURL, "gopher://") || strings.HasPrefix(lowerURL, "gophers://") {
+		// Gopher search: the query is appended to the selector separated by a
+		// tab (percent-encoded as %09 in the URL).
+		inputURL, err = buildGopherSearchURL(resp.URL, resp.Input)
+	} else {
+		inputURL, err = buildGeminiInputURL(resp.URL, resp.Input)
+	}
 	if err != nil {
 		gen := b.requestSeq.Add(1)
 		b.sendError(replier, resp.URL, fmt.Sprintf("Failed to build input URL: %v", err), gen)
@@ -1952,8 +1961,16 @@ func (b *GeminiBackend) fetchGeminiPageWithRedirectCount(replier *BackendReplier
 	settings, _ := b.settingsManager.LoadSettings()
 	isProxyConfigured := settings.ProxyURL != "" && settings.ProxyPort > 0
 
-	if parsedURL.Scheme != "gemini" && parsedURL.Scheme != "http" && parsedURL.Scheme != "https" {
-		b.sendError(replier, geminiURL, "URL must use gemini://, http://, or https:// scheme", gen)
+	if parsedURL.Scheme != "gemini" && parsedURL.Scheme != "gopher" && parsedURL.Scheme != "gophers" &&
+		parsedURL.Scheme != "http" && parsedURL.Scheme != "https" {
+		b.sendError(replier, geminiURL, "URL must use gemini://, gopher://, gophers://, http://, or https:// scheme", gen)
+		return
+	}
+
+	// Gopher is a separate plaintext protocol (port 70); it has no redirects,
+	// TLS certificates (except gophers://) or Gemini status codes.
+	if parsedURL.Scheme == "gopher" || parsedURL.Scheme == "gophers" {
+		b.fetchGopherPage(replier, geminiURL, gen)
 		return
 	}
 
