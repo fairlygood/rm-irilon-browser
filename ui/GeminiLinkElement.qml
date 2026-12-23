@@ -30,7 +30,7 @@ Item {
         text: "→ " + parent.text
         font.family: parent.fontFamily
         font.pixelSize: Math.round(textSize * scaleFactor)
-        color: "#000000"
+        color: "#0000ff"
         wrapMode: Text.WordWrap
 
         onTextChanged: {
