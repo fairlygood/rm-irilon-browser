@@ -327,18 +327,37 @@ func moveLegacyUserFile(homeDir, configDir, legacyName, fileName string) error {
 	if err := os.MkdirAll(configDir, 0700); err != nil {
 		return err
 	}
-	return os.Rename(legacyPath, newPath)
+	if err := os.Rename(legacyPath, newPath); err != nil {
+		return err
+	}
+	// The legacy files were created world-readable; certificates hold a private
+	// key, so tighten both files now that they sit in the private config dir.
+	return os.Chmod(newPath, 0600)
+}
+
+// userConfigPaths returns the user's home directory and the app's config
+// directory ($XDG_CONFIG_HOME/irilon, or ~/.config/irilon when unset). Older
+// versions stored the settings and certificates files directly in the home
+// directory, where they cluttered it alongside xochitl's own files.
+func userConfigPaths() (homeDir, configDir string, err error) {
+	homeDir, err = os.UserHomeDir()
+	if err != nil {
+		return "", "", fmt.Errorf("failed to get user home directory: %v", err)
+	}
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return "", "", fmt.Errorf("failed to get user config directory: %v", err)
+	}
+	return homeDir, filepath.Join(base, "irilon"), nil
 }
 
 // NewCertificateManager creates a new certificate manager
 func NewCertificateManager() (*CertificateManager, error) {
-	homeDir, err := os.UserHomeDir()
+	homeDir, configDir, err := userConfigPaths()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get user home directory: %v", err)
+		return nil, err
 	}
 
-	// XDG-style config location; older versions stored this in the home dir.
-	configDir := filepath.Join(homeDir, ".config", "irilon")
 	if err := moveLegacyUserFile(homeDir, configDir, ".gemini-certificates.json", "certificates.json"); err != nil {
 		return nil, fmt.Errorf("failed to migrate certificates file: %v", err)
 	}
@@ -768,13 +787,11 @@ func getDefaultBookmarks() []Bookmark {
 
 // NewSettingsManager creates a new settings manager
 func NewSettingsManager() (*SettingsManager, error) {
-	homeDir, err := os.UserHomeDir()
+	homeDir, configDir, err := userConfigPaths()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get user home directory: %v", err)
+		return nil, err
 	}
 
-	// XDG-style config location; older versions stored this in the home dir.
-	configDir := filepath.Join(homeDir, ".config", "irilon")
 	if err := moveLegacyUserFile(homeDir, configDir, ".irilon-settings.json", "settings.json"); err != nil {
 		return nil, fmt.Errorf("failed to migrate settings file: %v", err)
 	}
@@ -805,7 +822,7 @@ func NewSettingsManager() (*SettingsManager, error) {
 			return nil, fmt.Errorf("failed to create initial settings file: %v", err)
 		}
 
-		if err := os.WriteFile(settingsFile, data, 0644); err != nil {
+		if err := os.WriteFile(settingsFile, data, 0600); err != nil {
 			return nil, fmt.Errorf("failed to write initial settings file: %v", err)
 		}
 	}
@@ -843,7 +860,7 @@ func (sm *SettingsManager) SaveSettings(settings Settings) error {
 		return fmt.Errorf("failed to marshal settings: %v", err)
 	}
 
-	if err := os.WriteFile(sm.settingsFile, data, 0644); err != nil {
+	if err := os.WriteFile(sm.settingsFile, data, 0600); err != nil {
 		return fmt.Errorf("failed to write settings file: %v", err)
 	}
 

@@ -45,6 +45,8 @@ package() {
 
 predeinstall() {
 	if [ "$VELLUM_PURGE" = "1" ]; then
+		rm -rf /home/root/.config/irilon
+		# Files written by 1.0.1 and earlier, which lived in the home directory.
 		rm -f /home/root/.irilon-settings.json
 		rm -f /home/root/.gemini-certificates.json
 	fi
