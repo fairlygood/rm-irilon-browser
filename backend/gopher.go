@@ -176,7 +176,12 @@ func gopherMenuToGemtext(body []byte, source *gopherTarget) string {
 	lines := strings.Split(text, "\n")
 	var out []string
 	for _, line := range lines {
-		if line == "" || line == "." {
+		if line == "." {
+			continue
+		}
+		if line == "" {
+			// Preserve spacing between menu blocks.
+			out = append(out, "")
 			continue
 		}
 		itemType := line[0]
@@ -190,9 +195,9 @@ func gopherMenuToGemtext(body []byte, source *gopherTarget) string {
 
 		switch itemType {
 		case 'i':
-			if display != "" {
-				out = append(out, display)
-			}
+			// Info lines are the menu's text and vertical spacing: a blank
+			// info line becomes a paragraph break.
+			out = append(out, display)
 			continue
 		case '3':
 			msg := "Error"

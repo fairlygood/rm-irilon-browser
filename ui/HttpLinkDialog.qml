@@ -58,6 +58,10 @@ Rectangle {
                 horizontalAlignment: Text.AlignHCenter
             }
 
+            Item {
+                Layout.preferredHeight: Math.round(8 * scaleFactor)
+            }
+
             Button {
                 Layout.alignment: Qt.AlignHCenter
                 Layout.preferredHeight: 36 * scaleFactor

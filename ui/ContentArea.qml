@@ -155,8 +155,9 @@ Rectangle {
     }
 
     // Main content area (shown when neither bookmarks nor settings page is visible).
-    // Not interactive on purpose: page turns are discrete jumps via the tap
-    // zones, which avoids flick animations and overscroll on e-ink.
+    // Interactive finger scrolling; StopAtBounds removes the rubber-band
+    // overscroll past the ends that reads badly on e-ink, and the flick is
+    // kept short/gentle to limit repaint ghosting.
     Flickable {
         id: mainContentFlick
         anchors.fill: parent
@@ -166,8 +167,11 @@ Rectangle {
         anchors.bottomMargin: globalPadding
         visible: !showSettingsPage && !showBookmarksPage
         clip: true
-        interactive: false
+        interactive: true
+        flickableDirection: Flickable.VerticalFlick
         boundsBehavior: Flickable.StopAtBounds
+        flickDeceleration: 2500
+        maximumFlickVelocity: 2500
         contentWidth: width
         contentHeight: contentRenderer.height
 
@@ -184,30 +188,6 @@ Rectangle {
             onUrlClicked: (url, element) => contentArea.urlClicked(url, element)
         }
 
-        // Swipe up/down turns one page (no continuous follow, so e-ink gets a
-        // single repaint). Works with finger touch and the pen (mouse events).
-        DragHandler {
-            id: pageSwipeHandler
-            target: null
-            xAxis.enabled: false
-            dragThreshold: 30
-            property real lastY: 0
-            onActiveChanged: {
-                if (active) {
-                    lastY = 0
-                } else {
-                    if (Math.abs(lastY) >= 60) {
-                        contentArea.scrollByPage(lastY < 0 ? 1 : -1)
-                    }
-                    lastY = 0
-                }
-            }
-            onTranslationChanged: {
-                if (active) {
-                    lastY = translation.y
-                }
-            }
-        }
     }
 
     // Left tap zone for the previous page, sized to the outer margin so it
