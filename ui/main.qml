@@ -29,6 +29,11 @@ Rectangle {
     // Set when a brand-new URL is optimistically appended to history, so a
     // failed fetch for it can be rolled back again.
     property string pendingNewEntry: ""
+    // True once the backend has answered SESSION_GET (success or empty).
+    property bool sessionChecked: false
+    // True once the backend has answered SETTINGS_GET at least once.
+    property bool settingsLoaded: false
+    property int startupAttempts: 0
 
     onCurrentUrlChanged: {
         // Update isBookmarked status based on current URL
@@ -89,7 +94,54 @@ Rectangle {
     }
 
     Component.onCompleted: {
+        requestStartupState()
+    }
+
+    // The backend process and the frontend start in parallel, so the very
+    // first request can be dropped before the backend is connected (or the
+    // backend's connection event can arrive before the frontend is ready).
+    // Retry a few times until both settings and session have been answered.
+    function requestStartupState() {
         endpoint.sendMessage(701, "{}") // SETTINGS_GET
+        endpoint.sendMessage(801, "{}") // SESSION_GET
+    }
+
+    Timer {
+        id: startupRetryTimer
+        interval: 500
+        repeat: true
+        running: !mainWindow.settingsLoaded || !mainWindow.sessionChecked
+        onTriggered: {
+            mainWindow.startupAttempts += 1
+            if (mainWindow.startupAttempts > 20) {
+                stop()
+                return
+            }
+            if (!mainWindow.settingsLoaded) {
+                endpoint.sendMessage(701, "{}") // SETTINGS_GET
+            }
+            if (!mainWindow.sessionChecked) {
+                endpoint.sendMessage(801, "{}") // SESSION_GET
+            }
+        }
+    }
+
+    // Persist navigation state so the next launch can restore the last page.
+    function saveSession() {
+        endpoint.sendMessage(803, JSON.stringify({
+            "history": history,
+            "historyIndex": historyIndex,
+            "lastShownUrl": lastShownUrl
+        })) // SESSION_SAVE
+    }
+
+    // Load the homepage only when no session was restored and we are still on
+    // the initial blank page.
+    function maybeLoadHomepage() {
+        if (!sessionChecked || currentUrl !== "" || !homepageUrl) return
+        currentUrl = homepageUrl
+        pendingNewEntry = ""
+        endpoint.sendMessage(1, homepageUrl) // GEMINI_REQUEST
     }
 
     AppLoad {
@@ -149,10 +201,11 @@ Rectangle {
 
                         // Update content in ContentArea through BrowserWindow
                         // (note: image responses arrive separately as type 151)
-                        browserWindow.updateContent(response.content || "No content available")
+                        browserWindow.updateContent(response.content || "No content available", response.plainText === true)
                         lastShownUrl = response.url
                         // No click context carries over into a freshly loaded page
                         browserWindow.lastClickedElement = null
+                        saveSession()
                     } else {
                         // Show error dialog with the error message
                         errorDialog.errorMessage = response.error || "Unknown error"
@@ -179,6 +232,7 @@ Rectangle {
                                     historyIndex = shownIndex
                                 }
                             }
+                            saveSession()
                         }
                     }
                 } else if (type === 301) {  // BOOKMARK_RESPONSE
@@ -192,7 +246,7 @@ Rectangle {
                     try {
                         var response = JSON.parse(contents)
                         if (response.success && response.settings !== undefined) {
-                                
+                            settingsLoaded = true
                             // Update settings in main
                             homepageUrl = response.settings.homepage
                             globalTextSize = response.settings.textSize
@@ -207,11 +261,9 @@ Rectangle {
                             proxyPort = response.settings.proxyPort || 0
                             // Update settings in SettingsPage via ContentArea
                             browserWindow.updateSettingsPage(response.settings)
-                                                        // Load homepage automatically if available (only on initial load)
-                            if (homepageUrl && currentUrl === "") {
-                                currentUrl = homepageUrl
-                                endpoint.sendMessage(1, homepageUrl) // GEMINI_REQUEST
-                            }
+                                                        // Load the homepage only once both settings and the
+                            // saved session have answered (see maybeLoadHomepage).
+                            maybeLoadHomepage()
                         }
                     } catch (e) {
                         console.warn("irilon: message handler error: " + e)
@@ -266,6 +318,27 @@ Rectangle {
                     certificateChangedDialog.oldFingerprint = (response && response.oldFingerprint) || ""
                     certificateChangedDialog.newFingerprint = (response && response.newFingerprint) || ""
                     certificateChangedDialog.visible = true
+                } else if (type === 802) {  // SESSION_RESPONSE
+                    var session = JSON.parse(contents)
+                    sessionChecked = true
+                    if (session && session.history && session.history.length > 0 && session.lastShownUrl) {
+                        history = session.history
+                        var restoredIndex = session.historyIndex
+                        if (restoredIndex < 0 || restoredIndex >= history.length) {
+                            restoredIndex = history.length - 1
+                        }
+                        historyIndex = restoredIndex
+                        lastShownUrl = session.lastShownUrl
+                        currentUrl = session.lastShownUrl
+                        pendingNewEntry = ""
+                        // Cached-first: show the restored page instantly (and offline)
+                        endpoint.sendMessage(2, session.lastShownUrl) // GEMINI_REQUEST_CACHED
+                    } else {
+                        maybeLoadHomepage()
+                    }
+                } else if (type === 616) {  // KNOWN_HOSTS_RESPONSE
+                    var known = JSON.parse(contents)
+                    browserWindow.updateKnownHosts((known && known.hosts) || {})
                 } else if (type === 610) {  // CERTIFICATE_EXPIRED
                     var response = JSON.parse(contents)
                     certificateExpiredDialog.expiredUrl = (response && response.url) || currentUrl || ""
@@ -357,8 +430,8 @@ Rectangle {
                 mainWindow.pendingNewEntry = "";
                 var previousUrl = mainWindow.history[mainWindow.historyIndex];
                 mainWindow.currentUrl = previousUrl;
-                // Send message to backend to fetch the page
-                endpoint.sendMessage(1, previousUrl) // GEMINI_REQUEST
+                // Cached-first: back/forward should not re-fetch when cached
+                endpoint.sendMessage(2, previousUrl) // GEMINI_REQUEST_CACHED
             }
         }
 
@@ -369,8 +442,8 @@ Rectangle {
                 mainWindow.pendingNewEntry = "";
                 var nextUrl = mainWindow.history[mainWindow.historyIndex];
                 mainWindow.currentUrl = nextUrl;
-                // Send message to backend to fetch the page
-                endpoint.sendMessage(1, nextUrl) // GEMINI_REQUEST
+                // Cached-first: back/forward should not re-fetch when cached
+                endpoint.sendMessage(2, nextUrl) // GEMINI_REQUEST_CACHED
             }
         }
 
@@ -408,6 +481,18 @@ Rectangle {
         onSaveSettingsRequested: (settings) => {
             // Send settings to backend
             endpoint.sendMessage(702, JSON.stringify(settings)) // SETTINGS_SAVE
+        }
+
+        onKnownHostsListRequested: {
+            endpoint.sendMessage(615, "{}") // KNOWN_HOSTS_LIST
+        }
+
+        onForgetKnownHostRequested: (host) => {
+            endpoint.sendMessage(617, host) // KNOWN_HOST_FORGET
+        }
+
+        onUnbypassHostRequested: (host) => {
+            endpoint.sendMessage(618, host) // BYPASS_REMOVE
         }
 
         onToggleBookmark: {

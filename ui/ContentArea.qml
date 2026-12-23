@@ -14,6 +14,7 @@ Rectangle {
     property bool showBookmarksPage: false
     property string currentUrl: ""
     property string currentPageContent: "Welcome to the Gemini Browser!\n\nEnter a Gemini URL above to begin browsing."
+    property bool plainText: false
     property var bookmarks: []
 
     // Signals
@@ -25,11 +26,17 @@ Rectangle {
     signal associationListRequested()
     signal saveSettingsRequested(var settings)
     signal deleteBookmarkRequested(string url)
+    // Distinct names from BrowserWindow's signals: a handler on a signal may
+    // not call a same-named signal on itself (that recurses).
+    signal knownHostListRequested()
+    signal knownHostForgetRequested(string host)
+    signal hostUnbypassRequested(string host)
 
     function unloading() {
     }
 
-    function updateContent(content) {
+    function updateContent(content, plain) {
+        plainText = plain === true
         currentPageContent = content
         // Reset scroll position to top when new content is loaded. Deferred so
         // it runs after the new content has been laid out and the flickable's
@@ -79,6 +86,7 @@ Rectangle {
             settingsPage.proxyPort = settings.proxyPort !== undefined ? settings.proxyPort : 0
             // Update the UI fields with the new settings
             settingsPage.updateSettingsFields(settings)
+            settingsPage.updateBypassed(settings.bypassedUrls || [])
         }
     }
 
@@ -91,6 +99,12 @@ Rectangle {
     function updateCertificateAssociations(assocs) {
         if (settingsPage) {
             settingsPage.updateAssociations(assocs)
+        }
+    }
+
+    function updateKnownHosts(hosts) {
+        if (settingsPage) {
+            settingsPage.updateKnownHosts(hosts || {})
         }
     }
 
@@ -126,6 +140,15 @@ Rectangle {
         }
         onRequestAssociationList: {
             associationListRequested()
+        }
+        onRequestKnownHosts: {
+            knownHostListRequested()
+        }
+        onForgetKnownHost: (host) => {
+            knownHostForgetRequested(host)
+        }
+        onUnbypassHost: (host) => {
+            hostUnbypassRequested(host)
         }
     }
 
@@ -173,6 +196,7 @@ Rectangle {
             id: contentRenderer
             width: mainContentFlick.width
             content: contentArea.currentPageContent || "Welcome to the Gemini Browser!\n\nEnter a Gemini URL above to begin browsing."
+            plainText: contentArea.plainText
             scaleFactor: contentArea.scaleFactor || 2.0
             textSize: contentArea.globalTextSize || 18
             // The page padding comes from the Flickable's side margins below;

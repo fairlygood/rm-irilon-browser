@@ -8,6 +8,7 @@ Item {
 
     // Properties
     property string content: ""
+    property bool plainText: false  // render lines verbatim, not as gemtext
     property real scaleFactor: 2
     property int textSize: 18
     property int padding: 30  // Default padding
@@ -378,12 +379,35 @@ Item {
         })
     }
 
-    // Parse content when it changes
-    onContentChanged: {
+    // Plain text (text/plain, gopher type 0): one text element per line,
+    // never interpreted as gemtext headings/links/lists.
+    function parsePlainTextContent(text) {
+        clearContent()
+        if (!text) {
+            return
+        }
+        var lines = text.split('\n')
+        for (var i = 0; i < lines.length; i++) {
+            contentModel.append({
+                "type": "text",
+                "text": lines[i]
+            })
+        }
+    }
+
+    function refreshContent() {
         try {
-            parseAndDisplayGeminiContent(content)
+            if (plainText) {
+                parsePlainTextContent(content)
+            } else {
+                parseAndDisplayGeminiContent(content)
+            }
         } catch (e) {
             console.warn("irilon: content parse error: " + e)
         }
     }
+
+    // Parse content when it changes
+    onContentChanged: refreshContent()
+    onPlainTextChanged: refreshContent()
 }

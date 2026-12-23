@@ -337,16 +337,16 @@ func (b *GeminiBackend) fetchGopherPage(replier *BackendReplier, rawURL string, 
 
 	switch target.itemType {
 	case '0':
-		// Plain text file: show as a page (CRLF normalised).
+		// Plain text file: show verbatim (CRLF normalised).
 		text := strings.ReplaceAll(string(response), "\r\n", "\n")
-		b.sendResponse(replier, rawURL, text, gen)
+		b.sendPage(replier, rawURL, text, true, gen)
 	case '1', '7':
 		gemtext := gopherMenuToGemtext(response, target)
-		b.sendResponse(replier, rawURL, gemtext, gen)
+		b.sendPage(replier, rawURL, gemtext, false, gen)
 	case 'g', 'I':
 		mime := detectImageMime(response, target.itemType)
 		b.handleImageContent(replier, rawURL, mime, response, gen)
 	default:
-		b.sendResponse(replier, rawURL, unsupportedGopherMessage(target.itemType), gen)
+		b.sendPage(replier, rawURL, unsupportedGopherMessage(target.itemType), true, gen)
 	}
 }

@@ -2,8 +2,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -19,7 +20,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,8 +33,9 @@ const (
 	MSG_SYSTEM_NEW_COORDINATOR = 0xFFFFFFFE
 
 	// Application message types
-	GEMINI_REQUEST  = 1
-	GEMINI_RESPONSE = 101
+	GEMINI_REQUEST        = 1 // fetch (network); updates the page cache
+	GEMINI_REQUEST_CACHED = 2 // fetch preferring the page cache (back/forward/restore)
+	GEMINI_RESPONSE       = 101
 
 	// Bookmark message types
 	BOOKMARK_ADD      = 201
@@ -63,10 +64,21 @@ const (
 	CERTIFICATE_TRUST_NEW         = 613 // Frontend trusts the new fingerprint for a host
 	CERTIFICATE_ASSOCIATIONS      = 614 // Associations list/update without reloading the page
 
+	// Trusted-host / bypass management
+	KNOWN_HOSTS_LIST     = 615 // Frontend requests the TOFU pinned host list
+	KNOWN_HOSTS_RESPONSE = 616 // Backend sends {hosts: {host: fingerprint}}
+	KNOWN_HOST_FORGET    = 617 // Frontend forgets a pinned host's fingerprint
+	BYPASS_REMOVE        = 618 // Frontend removes a host from the certificate bypass list
+
 	// Settings message types
 	SETTINGS_GET      = 701 // Frontend requests current settings
 	SETTINGS_SAVE     = 702 // Frontend sends updated settings
 	SETTINGS_RESPONSE = 703 // Backend sends current settings
+
+	// Session persistence (history + last shown page)
+	SESSION_GET      = 801 // Frontend requests the saved session
+	SESSION_RESPONSE = 802 // Backend sends the saved session
+	SESSION_SAVE     = 803 // Frontend sends the updated session
 
 	// Inline image message types
 	INLINE_IMAGE_REQUEST  = 150 // Frontend requests inline image fetch
@@ -504,6 +516,32 @@ func (kh *KnownHosts) Trust(host, fingerprint string) error {
 	return nil
 }
 
+// List returns a copy of the pinned host -> fingerprint map.
+func (kh *KnownHosts) List() map[string]string {
+	if kh == nil {
+		return map[string]string{}
+	}
+	kh.mutex.Lock()
+	defer kh.mutex.Unlock()
+	return kh.load()
+}
+
+// Remove forgets the pinned fingerprint for host (the next visit records a
+// fresh one).
+func (kh *KnownHosts) Remove(host string) error {
+	if kh == nil || host == "" {
+		return nil
+	}
+	kh.mutex.Lock()
+	defer kh.mutex.Unlock()
+	hosts := kh.load()
+	if _, ok := hosts[host]; !ok {
+		return nil
+	}
+	delete(hosts, host)
+	return kh.save(hosts)
+}
+
 // writeEmptyCertificates writes a fresh certificate store to path.
 func writeEmptyCertificates(path string) error {
 	certificates := struct {
@@ -751,8 +789,9 @@ func (cm *CertificateManager) GenerateCertificate(commonName string) (Certificat
 	cm.mutex.Lock()
 	defer cm.mutex.Unlock()
 
-	// Generate private key
-	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	// Generate an ECDSA P-256 key: instant on tablet CPUs (RSA-2048 takes
+	// seconds there) and standard for Gemini client certificates.
+	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return Certificate{}, fmt.Errorf("failed to generate private key: %v", err)
 	}
@@ -774,7 +813,7 @@ func (cm *CertificateManager) GenerateCertificate(commonName string) (Certificat
 		},
 		NotBefore:             notBefore,
 		NotAfter:              notAfter,
-		KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 		BasicConstraintsValid: true,
 	}
@@ -907,10 +946,11 @@ func (cm *CertificateManager) RemoveCertificate(fingerprint string) error {
 
 // GeminiResponse represents the response structure sent to the frontend
 type GeminiResponse struct {
-	Success bool   `json:"success"`
-	URL     string `json:"url"`
-	Content string `json:"content,omitempty"`
-	Error   string `json:"error,omitempty"`
+	Success   bool   `json:"success"`
+	URL       string `json:"url"`
+	Content   string `json:"content,omitempty"`
+	PlainText bool   `json:"plainText,omitempty"`
+	Error     string `json:"error,omitempty"`
 }
 
 // SettingsManager handles application settings
@@ -1071,6 +1111,8 @@ type GeminiBackend struct {
 	certificateManager *CertificateManager
 	settingsManager    *SettingsManager
 	knownHosts         *KnownHosts
+	pageCache          *PageCache
+	session            *SessionStore
 	bypassedURLs       map[string]bool // Hosts that have bypassed certificate validation
 	bypassedURLsMutex  sync.RWMutex    // Mutex to protect bypassedURLs map
 	// requestSeq identifies the latest navigation request: fetches run in
@@ -1108,7 +1150,10 @@ func (b *GeminiBackend) HandleMessage(replier *BackendReplier, message Message) 
 		// Frontend terminating - no logging needed
 	case GEMINI_REQUEST:
 		gen := b.requestSeq.Add(1)
-		go b.fetchGeminiPageWithRedirectCount(replier, message.Content, 0, gen)
+		go b.handlePageRequest(replier, message.Content, gen, false)
+	case GEMINI_REQUEST_CACHED:
+		gen := b.requestSeq.Add(1)
+		go b.handlePageRequest(replier, message.Content, gen, true)
 	case INLINE_IMAGE_REQUEST:
 		gen := b.requestSeq.Add(1)
 		go b.fetchGeminiPageWithRedirectCount(replier, message.Content, 0, gen)
@@ -1144,6 +1189,16 @@ func (b *GeminiBackend) HandleMessage(replier *BackendReplier, message Message) 
 		b.handleGetSettings(replier)
 	case SETTINGS_SAVE:
 		b.handleSaveSettings(replier, message.Content)
+	case KNOWN_HOSTS_LIST:
+		b.handleListKnownHosts(replier)
+	case KNOWN_HOST_FORGET:
+		b.handleForgetKnownHost(replier, message.Content)
+	case BYPASS_REMOVE:
+		b.handleRemoveBypass(replier, message.Content)
+	case SESSION_GET:
+		b.handleGetSession(replier)
+	case SESSION_SAVE:
+		b.handleSaveSession(message.Content)
 	}
 }
 
@@ -1931,6 +1986,114 @@ func geminiTargetHost(parsedURL *url.URL) string {
 	return net.JoinHostPort(parsedURL.Hostname(), port)
 }
 
+// handlePageRequest fetches a page. When cacheFirst is set (back/forward and
+// session restore) a cached copy is served without touching the network;
+// otherwise the network is always used and a successful result updates the
+// page cache.
+func (b *GeminiBackend) handlePageRequest(replier *BackendReplier, rawURL string, gen uint64, cacheFirst bool) {
+	if b.stale(gen) {
+		return
+	}
+	if cacheFirst && b.pageCache != nil {
+		if content, plain, ok := b.pageCache.Get(rawURL); ok {
+			b.sendResponse(replier, rawURL, content, plain, gen)
+			return
+		}
+	}
+	b.fetchGeminiPageWithRedirectCount(replier, rawURL, 0, gen)
+}
+
+// handleGetSession sends the saved session (history and last shown URL).
+func (b *GeminiBackend) handleGetSession(replier *BackendReplier) {
+	session := Session{History: []string{}, HistoryIndex: -1}
+	if b.session != nil {
+		session = b.session.Load()
+		if session.History == nil {
+			session.History = []string{}
+		}
+	}
+	data, err := json.Marshal(session)
+	if err != nil {
+		return
+	}
+	if err := replier.SendMessage(SESSION_RESPONSE, string(data)); err != nil {
+		logError("send session: %v", err)
+	}
+}
+
+// handleSaveSession persists the session sent by the frontend.
+func (b *GeminiBackend) handleSaveSession(content string) {
+	if b.session == nil {
+		return
+	}
+	var session Session
+	if err := json.Unmarshal([]byte(content), &session); err != nil {
+		logError("parse session: %v", err)
+		return
+	}
+	if err := b.session.Save(normalizeSession(session)); err != nil {
+		logError("save session: %v", err)
+	}
+}
+
+// handleListKnownHosts sends the TOFU pinned hosts to the frontend.
+func (b *GeminiBackend) handleListKnownHosts(replier *BackendReplier) {
+	hosts := b.knownHosts.List()
+	response := struct {
+		Success bool              `json:"success"`
+		Hosts   map[string]string `json:"hosts"`
+	}{Success: true, Hosts: hosts}
+	data, err := json.Marshal(response)
+	if err != nil {
+		return
+	}
+	if err := replier.SendMessage(KNOWN_HOSTS_RESPONSE, string(data)); err != nil {
+		logError("send known hosts: %v", err)
+	}
+}
+
+// handleForgetKnownHost forgets a pinned fingerprint, then replies with the
+// updated list.
+func (b *GeminiBackend) handleForgetKnownHost(replier *BackendReplier, content string) {
+	host := strings.TrimSpace(content)
+	if host != "" && b.knownHosts != nil {
+		if err := b.knownHosts.Remove(host); err != nil {
+			logError("forget known host %s: %v", host, err)
+		}
+	}
+	b.handleListKnownHosts(replier)
+}
+
+// handleRemoveBypass removes a host from the certificate bypass list (memory
+// and settings) and answers with fresh settings so the UI updates.
+func (b *GeminiBackend) handleRemoveBypass(replier *BackendReplier, content string) {
+	host := hostnameOf(strings.TrimSpace(content))
+	if host != "" {
+		b.bypassedURLsMutex.Lock()
+		delete(b.bypassedURLs, host)
+		b.bypassedURLsMutex.Unlock()
+
+		if settings, err := b.settingsManager.LoadSettings(); err == nil {
+			kept := make([]string, 0, len(settings.BypassedURLs))
+			changed := false
+			for _, entry := range settings.BypassedURLs {
+				if hostnameOf(entry) == host {
+					changed = true
+					continue
+				}
+				kept = append(kept, entry)
+			}
+			if changed {
+				settings.BypassedURLs = kept
+				if err := b.settingsManager.SaveSettings(settings); err != nil {
+					logError("save bypass removal: %v", err)
+				}
+			}
+		}
+	}
+	b.handleGetSettings(replier)
+}
+
 // maxResponseSize caps how much a Gemini server can make the backend read: the
 // result is sent to the frontend as one AppLoad message (MAX_PACKAGE_SIZE).
 const maxResponseSize = 8 * 1024 * 1024
@@ -2134,23 +2297,28 @@ func (b *GeminiBackend) fetchGeminiPageWithRedirectCount(replier *BackendReplier
 		b.sendInputRequest(replier, geminiURL, content, true, gen)
 		return
 	case "20":
-		// Success - text/gemini or other content types.
-		// Peek at the first line to classify the content without splitting a
-		// possible binary payload into strings.
-		firstLine := firstLineOf(rawContent)
-		if strings.HasPrefix(firstLine, "image/") {
-			b.serveImageContent(replier, geminiURL, firstLine, rawContent, gen)
+		// Success. Per the spec the first line after the status line carries
+		// the MIME meta type; absent that, the body is gemtext as before.
+		metaLine := firstLineOf(rawContent)
+		base, hasMime := geminiMetaMime(metaLine)
+		if strings.HasPrefix(base, "image/") {
+			b.serveImageContent(replier, geminiURL, metaLine, rawContent, gen)
 			return
 		}
-		// Filter out the MIME type line if present (first line containing ";" or "text/gemini")
-		lines := strings.Split(content, "\n")
-		if len(lines) > 0 {
-			if strings.Contains(lines[0], ";") || strings.Contains(strings.ToLower(lines[0]), "text/gemini") {
-				// Remove the first line (MIME type)
-				content = strings.Join(lines[1:], "\n")
+		if hasMime {
+			body := afterFirstLine(rawContent)
+			switch {
+			case base == "text/gemini":
+				b.sendPage(replier, geminiURL, string(body), false, gen)
+			case strings.HasPrefix(base, "text/"):
+				// text/plain etc: render verbatim, never interpreted as gemtext.
+				b.sendPage(replier, geminiURL, string(body), true, gen)
+			default:
+				b.sendPage(replier, geminiURL, unsupportedContentMessage(base), true, gen)
 			}
+			return
 		}
-		b.sendResponse(replier, geminiURL, content, gen)
+		b.sendPage(replier, geminiURL, string(rawContent), false, gen)
 	case "21":
 		// Success - other MIME type (including images)
 		mimeType := firstLineOf(rawContent)
@@ -2162,7 +2330,7 @@ func (b *GeminiBackend) fetchGeminiPageWithRedirectCount(replier *BackendReplier
 		}
 		// For other binary content, send a notification (specific message for
 		// known types this device cannot display)
-		b.sendResponse(replier, geminiURL, unsupportedContentMessage(mimeType), gen)
+		b.sendPage(replier, geminiURL, unsupportedContentMessage(mimeType), true, gen)
 	case "60":
 		// Client certificate required
 		b.sendCertificateSelectRequest(replier, geminiURL, "Client certificate required", content, gen)
@@ -2178,15 +2346,28 @@ func (b *GeminiBackend) fetchGeminiPageWithRedirectCount(replier *BackendReplier
 	}
 }
 
+// sendPage sends a successful text page and stores it in the page cache so
+// back/forward and session restore can show it without the network.
+func (b *GeminiBackend) sendPage(replier *BackendReplier, url, content string, plainText bool, gen uint64) {
+	if b.stale(gen) {
+		return
+	}
+	if b.pageCache != nil {
+		b.pageCache.Put(url, content, plainText)
+	}
+	b.sendResponse(replier, url, content, plainText, gen)
+}
+
 // sendResponse sends a successful response to the frontend
-func (b *GeminiBackend) sendResponse(replier *BackendReplier, url, content string, gen uint64) {
+func (b *GeminiBackend) sendResponse(replier *BackendReplier, url, content string, plainText bool, gen uint64) {
 	if b.stale(gen) {
 		return
 	}
 	response := GeminiResponse{
-		Success: true,
-		URL:     url,
-		Content: content,
+		Success:   true,
+		URL:       url,
+		Content:   content,
+		PlainText: plainText,
 	}
 
 	jsonResponse, err := json.Marshal(response)
@@ -2338,6 +2519,29 @@ type ImageResponse struct {
 	IsInline bool `json:"isInline"`
 }
 
+// geminiMetaMime reports whether a 20 response's first line is a MIME type
+// (e.g. "text/gemini; charset=utf-8") and returns its lower-cased base type.
+func geminiMetaMime(firstLine string) (string, bool) {
+	base := strings.ToLower(strings.TrimSpace(strings.SplitN(firstLine, ";", 2)[0]))
+	if strings.ContainsAny(base, " \t") || !strings.Contains(base, "/") {
+		return "", false
+	}
+	parts := strings.SplitN(base, "/", 2)
+	if parts[0] == "" || parts[1] == "" {
+		return "", false
+	}
+	return base, true
+}
+
+// afterFirstLine returns the bytes after the first newline of a raw response.
+func afterFirstLine(raw []byte) []byte {
+	idx := bytes.IndexByte(raw, '\n')
+	if idx < 0 || idx == len(raw)-1 {
+		return nil
+	}
+	return raw[idx+1:]
+}
+
 // firstLineOf returns the trimmed first line of a raw response body without
 // converting the whole body to a string (important for binary payloads).
 func firstLineOf(raw []byte) string {
@@ -2422,41 +2626,6 @@ func imageExtension(mimeType string) string {
 	}
 }
 
-// pruneImageCache deletes cached images older than maxAge and keeps at most
-// maxFiles entries (oldest removed first).
-func pruneImageCache(dir string, maxAge time.Duration, maxFiles int) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
-	cutoff := time.Now().Add(-maxAge)
-	type cachedFile struct {
-		name    string
-		modTime time.Time
-	}
-	var keep []cachedFile
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		info, err := e.Info()
-		if err != nil {
-			continue
-		}
-		if info.ModTime().Before(cutoff) {
-			os.Remove(filepath.Join(dir, e.Name()))
-			continue
-		}
-		keep = append(keep, cachedFile{name: e.Name(), modTime: info.ModTime()})
-	}
-	if len(keep) > maxFiles {
-		sort.Slice(keep, func(i, j int) bool { return keep[i].modTime.Before(keep[j].modTime) })
-		for _, f := range keep[:len(keep)-maxFiles] {
-			os.Remove(filepath.Join(dir, f.name))
-		}
-	}
-}
-
 // handleImageContent processes binary image content by writing it to the image
 // cache (keyed by URL) and sending the path to the frontend.
 func (b *GeminiBackend) handleImageContent(replier *BackendReplier, geminiURL, mimeType string, rawData []byte, gen uint64) {
@@ -2527,6 +2696,7 @@ func (b *GeminiBackend) sendImageError(replier *BackendReplier, url, errorMsg st
 
 func main() {
 	if len(os.Args) < 2 {
+		logError("usage: %s <appload socket path>", os.Args[0])
 		os.Exit(1)
 	}
 
@@ -2535,30 +2705,48 @@ func main() {
 	// Initialize certificate manager
 	certificateManager, err := NewCertificateManager()
 	if err != nil {
+		logError("certificate manager: %v", err)
 		os.Exit(1)
 	}
 
 	// Initialize settings manager
 	settingsManager, err := NewSettingsManager()
 	if err != nil {
+		logError("settings manager: %v", err)
 		os.Exit(1)
+	}
+
+	// Trim old cached images and pages from previous sessions.
+	if dir, err := imageCacheDir(); err == nil {
+		pruneCacheDir(dir, 7*24*time.Hour, 200)
+	}
+	var pageCache *PageCache
+	if cacheBase, err := os.UserCacheDir(); err == nil {
+		pageDir := filepath.Join(cacheBase, "irilon", "pages")
+		if err := os.MkdirAll(pageDir, 0700); err == nil {
+			pruneCacheDir(pageDir, 7*24*time.Hour, 100)
+			pageCache = NewPageCache(pageDir)
+		}
 	}
 
 	backend := &GeminiBackend{
 		certificateManager: certificateManager,
 		settingsManager:    settingsManager,
 		knownHosts:         NewKnownHosts(filepath.Join(certificateManager.certDir, "known_hosts.json")),
+		pageCache:          pageCache,
+		session:            NewSessionStore(filepath.Join(certificateManager.certDir, "session.json")),
 		bypassedURLs:       make(map[string]bool),
 	}
 
 	app, err := NewAppLoad(socketPath, backend)
 	if err != nil {
+		logError("appload connection: %v", err)
 		os.Exit(1)
 	}
 	defer app.Close()
 
 	err = app.Run()
 	if err != nil {
-		logError("%v", err)
+		logError("run: %v", err)
 	}
 }

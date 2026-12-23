@@ -60,7 +60,7 @@ func TestPruneImageCache(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	pruneImageCache(dir, 7*24*time.Hour, 2)
+	pruneCacheDir(dir, 7*24*time.Hour, 2)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
