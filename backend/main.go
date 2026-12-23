@@ -11,9 +11,9 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"math/big"
 	"net"
 	"net/url"
@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -57,6 +58,9 @@ const (
 	CERTIFICATE_DISASSOCIATE      = 609 // Remove domain-certificate association
 	CERTIFICATE_EXPIRED           = 610 // Certificate has expired
 	CERTIFICATE_BYPASS            = 611 // User chose to bypass certificate validation
+	CERTIFICATE_CHANGED           = 612 // Backend asks frontend to confirm a changed certificate fingerprint
+	CERTIFICATE_TRUST_NEW         = 613 // Frontend trusts the new fingerprint for a host
+	CERTIFICATE_ASSOCIATIONS      = 614 // Associations list/update without reloading the page
 
 	// Settings message types
 	SETTINGS_GET      = 701 // Frontend requests current settings
@@ -168,6 +172,7 @@ type AppLoadBackend interface {
 // BackendReplier handles sending messages back to the frontend
 type BackendReplier struct {
 	fd     int
+	mutex  sync.Mutex // frames messages from concurrent fetches must not interleave
 	locked bool
 }
 
@@ -285,8 +290,14 @@ func (app *AppLoad) Run() error {
 
 // SendMessage sends a message to the frontend
 func (replier *BackendReplier) SendMessage(msgType uint32, content string) error {
+	replier.mutex.Lock()
+	defer replier.mutex.Unlock()
+
 	if replier.locked {
 		return fmt.Errorf("cannot send message to terminating frontend")
+	}
+	if len(content) > MAX_PACKAGE_SIZE {
+		return fmt.Errorf("message too large for AppLoad protocol: %d bytes", len(content))
 	}
 
 	// Create header (little-endian)
@@ -351,6 +362,174 @@ func userConfigPaths() (homeDir, configDir string, err error) {
 	return homeDir, filepath.Join(base, "irilon"), nil
 }
 
+// writeFileAtomic writes data to path through a temp file in the same
+// directory and a rename, so a crash or power loss can never leave a
+// half-written config file behind.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	// Best-effort directory sync so the rename itself is durable.
+	if d, err := os.Open(dir); err == nil {
+		d.Sync()
+		d.Close()
+	}
+	return nil
+}
+
+// backupCorruptFile moves a file that cannot be parsed out of the way so a
+// fresh default can be written while keeping the bad copy for inspection.
+func backupCorruptFile(path string) {
+	backup := fmt.Sprintf("%s.corrupt-%s", path, time.Now().UTC().Format("20060102T150405Z"))
+	os.Rename(path, backup)
+}
+
+// KnownHosts stores the first-seen certificate fingerprint per Gemini host
+// (trust on first use). Gemini has no CA system: a host that later presents a
+// different certificate is an error the user has to confirm.
+type KnownHosts struct {
+	path  string
+	mutex sync.Mutex
+}
+
+type knownHostsError struct {
+	Host      string
+	Stored    string
+	Presented string
+}
+
+func (e *knownHostsError) Error() string {
+	return fmt.Sprintf("certificate for %s has changed (stored %s, presented %s)", e.Host, e.Stored, e.Presented)
+}
+
+func NewKnownHosts(path string) *KnownHosts {
+	return &KnownHosts{path: path}
+}
+
+func (kh *KnownHosts) load() map[string]string {
+	hosts := make(map[string]string)
+	data, err := os.ReadFile(kh.path)
+	if err != nil {
+		return hosts
+	}
+	if err := json.Unmarshal(data, &hosts); err != nil {
+		return make(map[string]string)
+	}
+	if hosts == nil {
+		hosts = make(map[string]string)
+	}
+	return hosts
+}
+
+func (kh *KnownHosts) save(hosts map[string]string) error {
+	data, err := json.MarshalIndent(hosts, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(kh.path), 0700); err != nil {
+		return err
+	}
+	return writeFileAtomic(kh.path, data, 0600)
+}
+
+// Check verifies the presented fingerprint for host. The first fingerprint
+// seen for a host is recorded; a different one returns *knownHostsError.
+func (kh *KnownHosts) Check(host, fingerprint string) error {
+	if host == "" || fingerprint == "" {
+		return fmt.Errorf("missing host or certificate fingerprint")
+	}
+	kh.mutex.Lock()
+	defer kh.mutex.Unlock()
+	hosts := kh.load()
+	if stored, ok := hosts[host]; ok {
+		if stored == fingerprint {
+			return nil
+		}
+		return &knownHostsError{Host: host, Stored: stored, Presented: fingerprint}
+	}
+	hosts[host] = fingerprint
+	if err := kh.save(hosts); err != nil {
+		return fmt.Errorf("failed to record certificate for %s: %v", host, err)
+	}
+	return nil
+}
+
+// Trust records fingerprint as the accepted (or replacement) certificate for
+// host, e.g. after the user confirmed a changed certificate.
+func (kh *KnownHosts) Trust(host, fingerprint string) error {
+	if host == "" || fingerprint == "" {
+		return fmt.Errorf("missing host or certificate fingerprint")
+	}
+	kh.mutex.Lock()
+	defer kh.mutex.Unlock()
+	hosts := kh.load()
+	hosts[host] = fingerprint
+	if err := kh.save(hosts); err != nil {
+		return fmt.Errorf("failed to save certificate for %s: %v", host, err)
+	}
+	return nil
+}
+
+// writeEmptyCertificates writes a fresh certificate store to path.
+func writeEmptyCertificates(path string) error {
+	certificates := struct {
+		Certificates []Certificate     `json:"certificates"`
+		Associations map[string]string `json:"associations"` // domain -> cert fingerprint
+	}{
+		Certificates: []Certificate{},
+		Associations: make(map[string]string),
+	}
+	data, err := json.MarshalIndent(certificates, "", "  ")
+	if err != nil {
+		return fmt.Errorf("failed to create initial certificates file: %v", err)
+	}
+	if err := writeFileAtomic(path, data, 0600); err != nil {
+		return fmt.Errorf("failed to write initial certificates file: %v", err)
+	}
+	return nil
+}
+
+// validateCertificatesFile reports whether path parses as a certificate store.
+func validateCertificatesFile(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var certData struct {
+		Certificates []Certificate     `json:"certificates"`
+		Associations map[string]string `json:"associations"`
+	}
+	return json.Unmarshal(data, &certData)
+}
+
 // NewCertificateManager creates a new certificate manager
 func NewCertificateManager() (*CertificateManager, error) {
 	homeDir, configDir, err := userConfigPaths()
@@ -370,22 +549,17 @@ func NewCertificateManager() (*CertificateManager, error) {
 
 	// Create certificates file if it doesn't exist
 	if _, err := os.Stat(certFilePath); os.IsNotExist(err) {
-		// Create empty certificates file
-		certificates := struct {
-			Certificates []Certificate     `json:"certificates"`
-			Associations map[string]string `json:"associations"` // domain -> cert fingerprint
-		}{
-			Certificates: []Certificate{},
-			Associations: make(map[string]string),
+		if err := writeEmptyCertificates(certFilePath); err != nil {
+			return nil, err
 		}
-
-		data, err := json.MarshalIndent(certificates, "", "  ")
-		if err != nil {
-			return nil, fmt.Errorf("failed to create initial certificates file: %v", err)
-		}
-
-		if err := os.WriteFile(certFilePath, data, 0600); err != nil {
-			return nil, fmt.Errorf("failed to write initial certificates file: %v", err)
+	} else {
+		// A corrupt file (e.g. from an interrupted write in an older version)
+		// used to brick every certificate operation; keep a copy and start fresh.
+		if err := validateCertificatesFile(certFilePath); err != nil {
+			backupCorruptFile(certFilePath)
+			if err := writeEmptyCertificates(certFilePath); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -479,7 +653,7 @@ func (cm *CertificateManager) SetCertificateForDomain(domain, certId string) err
 		return fmt.Errorf("failed to marshal certificates data: %v", err)
 	}
 
-	if err := os.WriteFile(cm.assocFilePath, newData, 0600); err != nil {
+	if err := writeFileAtomic(cm.assocFilePath, newData, 0600); err != nil {
 		return fmt.Errorf("failed to write certificates file: %v", err)
 	}
 
@@ -658,7 +832,7 @@ func (cm *CertificateManager) GenerateCertificate(commonName string) (Certificat
 		return Certificate{}, fmt.Errorf("failed to marshal certificates data: %v", err)
 	}
 
-	if err := os.WriteFile(cm.assocFilePath, newData, 0600); err != nil {
+	if err := writeFileAtomic(cm.assocFilePath, newData, 0600); err != nil {
 		return Certificate{}, fmt.Errorf("failed to write certificates file: %v", err)
 	}
 
@@ -718,7 +892,7 @@ func (cm *CertificateManager) RemoveCertificate(fingerprint string) error {
 		return fmt.Errorf("failed to marshal certificates data: %v", err)
 	}
 
-	if err := os.WriteFile(cm.assocFilePath, newData, 0600); err != nil {
+	if err := writeFileAtomic(cm.assocFilePath, newData, 0600); err != nil {
 		return fmt.Errorf("failed to write certificates file: %v", err)
 	}
 
@@ -801,35 +975,54 @@ func NewSettingsManager() (*SettingsManager, error) {
 
 	settingsFile := filepath.Join(configDir, "settings.json")
 
-	// Create file if it doesn't exist
 	if _, err := os.Stat(settingsFile); os.IsNotExist(err) {
-		// Load default bookmarks
-		defaultBookmarks := getDefaultBookmarks()
-
-		// Create default settings with default bookmarks
-		settings := Settings{
-			Padding:      50,
-			TextSize:     18,
-			Homepage:     "gemini://geminiprotocol.net/",
-			Bookmarks:    defaultBookmarks,
-			BypassedURLs: []string{},
-			ProxyURL:     "",
-			ProxyPort:    0,
+		if err := writeDefaultSettings(settingsFile); err != nil {
+			return nil, err
 		}
-
-		data, err := json.MarshalIndent(settings, "", "  ")
-		if err != nil {
-			return nil, fmt.Errorf("failed to create initial settings file: %v", err)
-		}
-
-		if err := os.WriteFile(settingsFile, data, 0600); err != nil {
-			return nil, fmt.Errorf("failed to write initial settings file: %v", err)
+	} else if err := validateSettingsFile(settingsFile); err != nil {
+		// A corrupt settings file used to brick the app (no homepage, every
+		// save failing); keep the bad copy and start from defaults.
+		backupCorruptFile(settingsFile)
+		if err := writeDefaultSettings(settingsFile); err != nil {
+			return nil, err
 		}
 	}
 
 	return &SettingsManager{
 		settingsFile: settingsFile,
 	}, nil
+}
+
+// writeDefaultSettings writes the initial settings file (with the default
+// bookmarks and homepage).
+func writeDefaultSettings(path string) error {
+	settings := Settings{
+		Padding:      50,
+		TextSize:     18,
+		Homepage:     "gemini://geminiprotocol.net/",
+		Bookmarks:    getDefaultBookmarks(),
+		BypassedURLs: []string{},
+		ProxyURL:     "",
+		ProxyPort:    0,
+	}
+	data, err := json.MarshalIndent(settings, "", "  ")
+	if err != nil {
+		return fmt.Errorf("failed to create initial settings file: %v", err)
+	}
+	if err := writeFileAtomic(path, data, 0600); err != nil {
+		return fmt.Errorf("failed to write initial settings file: %v", err)
+	}
+	return nil
+}
+
+// validateSettingsFile reports whether path parses as a settings file.
+func validateSettingsFile(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var settings Settings
+	return json.Unmarshal(data, &settings)
 }
 
 // LoadSettings loads settings from the JSON file
@@ -860,7 +1053,7 @@ func (sm *SettingsManager) SaveSettings(settings Settings) error {
 		return fmt.Errorf("failed to marshal settings: %v", err)
 	}
 
-	if err := os.WriteFile(sm.settingsFile, data, 0600); err != nil {
+	if err := writeFileAtomic(sm.settingsFile, data, 0600); err != nil {
 		return fmt.Errorf("failed to write settings file: %v", err)
 	}
 
@@ -871,21 +1064,48 @@ func (sm *SettingsManager) SaveSettings(settings Settings) error {
 type GeminiBackend struct {
 	certificateManager *CertificateManager
 	settingsManager    *SettingsManager
+	knownHosts         *KnownHosts
 	bypassedURLs       map[string]bool // Hosts that have bypassed certificate validation
 	bypassedURLsMutex  sync.RWMutex    // Mutex to protect bypassedURLs map
+	// requestSeq identifies the latest navigation request: fetches run in
+	// goroutines and a superseded one drops its response instead of the
+	// frontend showing a stale page.
+	requestSeq atomic.Uint64
+}
+
+// stale reports whether gen is no longer the latest navigation request.
+func (b *GeminiBackend) stale(gen uint64) bool {
+	return gen != b.requestSeq.Load()
+}
+
+// publicCertificates returns copies of certs without the PEM certificate and
+// private key data, for sending to the frontend (which only shows metadata).
+func publicCertificates(certs []Certificate) []Certificate {
+	out := make([]Certificate, len(certs))
+	for i, cert := range certs {
+		cert.CertPEM = ""
+		cert.KeyPEM = ""
+		out[i] = cert
+	}
+	return out
 }
 
 // HandleMessage processes messages from the QML frontend
 func (b *GeminiBackend) HandleMessage(replier *BackendReplier, message Message) {
 	switch message.MsgType {
 	case MSG_SYSTEM_NEW_COORDINATOR:
-		// Frontend connected - no logging needed
+		// A frontend connected (or reconnected): push the current settings so
+		// the frontend does not depend on its own first request winning the
+		// race against the backend connecting to AppLoad.
+		b.handleGetSettings(replier)
 	case MSG_SYSTEM_TERMINATE:
 		// Frontend terminating - no logging needed
 	case GEMINI_REQUEST:
-		b.fetchGeminiPageWithRedirectCount(replier, message.Content, 0)
+		gen := b.requestSeq.Add(1)
+		go b.fetchGeminiPageWithRedirectCount(replier, message.Content, 0, gen)
 	case INLINE_IMAGE_REQUEST:
-		b.fetchGeminiPageWithRedirectCount(replier, message.Content, 0)
+		gen := b.requestSeq.Add(1)
+		go b.fetchGeminiPageWithRedirectCount(replier, message.Content, 0, gen)
 	case BOOKMARK_ADD:
 		b.handleAddBookmark(replier, message.Content)
 	case BOOKMARK_REMOVE:
@@ -906,6 +1126,8 @@ func (b *GeminiBackend) HandleMessage(replier *BackendReplier, message Message) 
 		b.handleCertificateSelectResponse(replier, message.Content)
 	case CERTIFICATE_BYPASS:
 		b.addBypassedURL(message.Content)
+	case CERTIFICATE_TRUST_NEW:
+		b.handleCertificateTrust(replier, message.Content)
 	case INPUT_RESPONSE:
 		// The user answered an input prompt (status 10/11). Re-issue the
 		// original request with the input appended as a query string.
@@ -1102,7 +1324,7 @@ func (b *GeminiBackend) handleListCertificates(replier *BackendReplier) {
 
 	response := CertificateResponse{
 		Success:      true,
-		Certificates: certificates,
+		Certificates: publicCertificates(certificates),
 	}
 	b.sendCertificateResponse(replier, response)
 }
@@ -1141,7 +1363,7 @@ func (b *GeminiBackend) handleGenerateCertificate(replier *BackendReplier, conte
 
 	response := CertificateResponse{
 		Success:      true,
-		Certificates: certificates,
+		Certificates: publicCertificates(certificates),
 	}
 	b.sendCertificateResponse(replier, response)
 }
@@ -1192,7 +1414,7 @@ func (b *GeminiBackend) handleRemoveCertificate(replier *BackendReplier, content
 
 	response := CertificateResponse{
 		Success:      true,
-		Certificates: certificates,
+		Certificates: publicCertificates(certificates),
 	}
 	b.sendCertificateResponse(replier, response)
 
@@ -1211,7 +1433,7 @@ func (b *GeminiBackend) handleRemoveCertificate(replier *BackendReplier, content
 		return
 	}
 
-	err = replier.SendMessage(CERTIFICATE_SELECT_RESPONSE, string(jsonResponse))
+	err = replier.SendMessage(CERTIFICATE_ASSOCIATIONS, string(jsonResponse))
 	if err != nil {
 	}
 }
@@ -1272,7 +1494,7 @@ func (b *GeminiBackend) handleDisassociateDomain(replier *BackendReplier, conten
 		return
 	}
 
-	if err := os.WriteFile(b.certificateManager.assocFilePath, newData, 0600); err != nil {
+	if err := writeFileAtomic(b.certificateManager.assocFilePath, newData, 0600); err != nil {
 		response := CertificateResponse{
 			Success: false,
 			Error:   fmt.Sprintf("Failed to write associations file: %v", err),
@@ -1400,7 +1622,9 @@ func (b *GeminiBackend) handleListCertificateAssociations(replier *BackendReplie
 		return
 	}
 
-	err = replier.SendMessage(CERTIFICATE_SELECT_RESPONSE, string(jsonResponse))
+	// 614 updates the association list in the settings page without the
+	// page reload that CERTIFICATE_SELECT_RESPONSE (607) triggers.
+	err = replier.SendMessage(CERTIFICATE_ASSOCIATIONS, string(jsonResponse))
 	if err != nil {
 	}
 }
@@ -1424,11 +1648,13 @@ func (b *GeminiBackend) handleInputResponse(replier *BackendReplier, content str
 
 	inputURL, err := buildGeminiInputURL(resp.URL, resp.Input)
 	if err != nil {
-		b.sendError(replier, resp.URL, fmt.Sprintf("Failed to build input URL: %v", err))
+		gen := b.requestSeq.Add(1)
+		b.sendError(replier, resp.URL, fmt.Sprintf("Failed to build input URL: %v", err), gen)
 		return
 	}
 
-	b.fetchGeminiPageWithRedirectCount(replier, inputURL, 0)
+	gen := b.requestSeq.Add(1)
+	go b.fetchGeminiPageWithRedirectCount(replier, inputURL, 0, gen)
 }
 
 // buildGeminiInputURL appends user input to a Gemini URL as a query string.
@@ -1461,7 +1687,10 @@ func buildGeminiInputURL(baseURL, userInput string) (string, error) {
 }
 
 // sendInputRequest sends an input request to the frontend
-func (b *GeminiBackend) sendInputRequest(replier *BackendReplier, geminiURL, prompt string, sensitive bool) {
+func (b *GeminiBackend) sendInputRequest(replier *BackendReplier, geminiURL, prompt string, sensitive bool, gen uint64) {
+	if b.stale(gen) {
+		return
+	}
 	request := InputRequest{
 		Prompt:    prompt,
 		Sensitive: sensitive,
@@ -1470,7 +1699,7 @@ func (b *GeminiBackend) sendInputRequest(replier *BackendReplier, geminiURL, pro
 
 	jsonRequest, err := json.Marshal(request)
 	if err != nil {
-		b.sendError(replier, geminiURL, "Failed to create input request")
+		b.sendError(replier, geminiURL, "Failed to create input request", gen)
 		return
 	}
 
@@ -1480,11 +1709,14 @@ func (b *GeminiBackend) sendInputRequest(replier *BackendReplier, geminiURL, pro
 }
 
 // sendCertificateSelectRequest sends a certificate selection request to the frontend
-func (b *GeminiBackend) sendCertificateSelectRequest(replier *BackendReplier, geminiURL, prompt, meta string) {
+func (b *GeminiBackend) sendCertificateSelectRequest(replier *BackendReplier, geminiURL, prompt, meta string, gen uint64) {
+	if b.stale(gen) {
+		return
+	}
 	// Get list of available certificates
 	certificates, err := b.certificateManager.ListCertificates()
 	if err != nil {
-		b.sendError(replier, geminiURL, fmt.Sprintf("Certificate required: %s - %s", prompt, meta))
+		b.sendError(replier, geminiURL, fmt.Sprintf("Certificate required: %s - %s", prompt, meta), gen)
 		return
 	}
 
@@ -1492,18 +1724,18 @@ func (b *GeminiBackend) sendCertificateSelectRequest(replier *BackendReplier, ge
 		Prompt:       prompt,
 		Meta:         meta,
 		URL:          geminiURL,
-		Certificates: certificates,
+		Certificates: publicCertificates(certificates),
 	}
 
 	jsonRequest, err := json.Marshal(request)
 	if err != nil {
-		b.sendError(replier, geminiURL, fmt.Sprintf("Certificate required: %s - %s", prompt, meta))
+		b.sendError(replier, geminiURL, fmt.Sprintf("Certificate required: %s - %s", prompt, meta), gen)
 		return
 	}
 
 	err = replier.SendMessage(CERTIFICATE_SELECT, string(jsonRequest))
 	if err != nil {
-		b.sendError(replier, geminiURL, fmt.Sprintf("Certificate required: %s - %s", prompt, meta))
+		b.sendError(replier, geminiURL, fmt.Sprintf("Certificate required: %s - %s", prompt, meta), gen)
 	}
 }
 
@@ -1599,17 +1831,94 @@ func (b *GeminiBackend) sendSettingsResponse(replier *BackendReplier, response S
 	}
 }
 
+// verifyCertificate decides whether a Gemini server certificate is acceptable:
+// the user's per-host bypass, then expiry, then trust-on-first-use pinning.
+func (b *GeminiBackend) verifyCertificate(host, fingerprint string, cert *x509.Certificate, bypassed bool) error {
+	if bypassed {
+		return nil
+	}
+	if cert == nil {
+		return fmt.Errorf("no certificate presented")
+	}
+	now := time.Now()
+	if now.Before(cert.NotBefore) {
+		return fmt.Errorf("certificate not yet valid")
+	}
+	if now.After(cert.NotAfter) {
+		return fmt.Errorf("certificate has expired")
+	}
+	if b.knownHosts == nil {
+		return nil
+	}
+	return b.knownHosts.Check(host, fingerprint)
+}
+
+// handleCertificateTrust records a certificate fingerprint the user accepted
+// after a fingerprint change (CERTIFICATE_TRUST_NEW). The frontend then asks
+// for the page again.
+func (b *GeminiBackend) handleCertificateTrust(replier *BackendReplier, content string) {
+	var req struct {
+		URL         string `json:"url"`
+		Fingerprint string `json:"fingerprint"`
+	}
+	if err := json.Unmarshal([]byte(content), &req); err != nil {
+		return
+	}
+	host := hostnameOf(req.URL)
+	if host == "" || b.knownHosts == nil {
+		return
+	}
+	if err := b.knownHosts.Trust(host, req.Fingerprint); err != nil {
+	}
+}
+
+// sendCertificateChanged tells the frontend that the host presented a
+// different certificate than the one stored, so the user can confirm it.
+func (b *GeminiBackend) sendCertificateChanged(replier *BackendReplier, url string, mismatch *knownHostsError, gen uint64) {
+	if b.stale(gen) {
+		return
+	}
+	response := struct {
+		URL            string `json:"url"`
+		Host           string `json:"host"`
+		OldFingerprint string `json:"oldFingerprint"`
+		NewFingerprint string `json:"newFingerprint"`
+	}{
+		URL:            url,
+		Host:           mismatch.Host,
+		OldFingerprint: mismatch.Stored,
+		NewFingerprint: mismatch.Presented,
+	}
+	jsonResponse, err := json.Marshal(response)
+	if err != nil {
+		return
+	}
+	replier.SendMessage(CERTIFICATE_CHANGED, string(jsonResponse))
+}
+
+// maxResponseSize caps how much a Gemini server can make the backend read: the
+// result is sent to the frontend as one AppLoad message (MAX_PACKAGE_SIZE).
+const maxResponseSize = 8 * 1024 * 1024
+
+// requestTimeout bounds a whole Gemini request (dial, TLS handshake, write,
+// read) so a stalled server cannot hold a goroutine and connection open.
+const requestTimeout = 30 * time.Second
+
 // fetchGeminiPageWithRedirectCount retrieves content from a Gemini URL with redirect loop protection
-func (b *GeminiBackend) fetchGeminiPageWithRedirectCount(replier *BackendReplier, geminiURL string, redirectCount int) {
+func (b *GeminiBackend) fetchGeminiPageWithRedirectCount(replier *BackendReplier, geminiURL string, redirectCount int, gen uint64) {
+	// This request was superseded by a newer navigation; drop it silently.
+	if b.stale(gen) {
+		return
+	}
 	// Check for redirect loops (max 5 redirects as per Gemini spec)
 	if redirectCount >= 5 {
-		b.sendError(replier, geminiURL, "Too many redirects (max 5)")
+		b.sendError(replier, geminiURL, "Too many redirects (max 5)", gen)
 		return
 	}
 	// Validate and parse the URL
 	parsedURL, err := url.Parse(geminiURL)
 	if err != nil {
-		b.sendError(replier, geminiURL, fmt.Sprintf("Invalid URL: %v", err))
+		b.sendError(replier, geminiURL, fmt.Sprintf("Invalid URL: %v", err), gen)
 		return
 	}
 
@@ -1618,13 +1927,13 @@ func (b *GeminiBackend) fetchGeminiPageWithRedirectCount(replier *BackendReplier
 	isProxyConfigured := settings.ProxyURL != "" && settings.ProxyPort > 0
 
 	if parsedURL.Scheme != "gemini" && parsedURL.Scheme != "http" && parsedURL.Scheme != "https" {
-		b.sendError(replier, geminiURL, "URL must use gemini://, http://, or https:// scheme")
+		b.sendError(replier, geminiURL, "URL must use gemini://, http://, or https:// scheme", gen)
 		return
 	}
 
 	// For HTTP/HTTPS URLs, we need a proxy to translate them to Gemini
 	if (parsedURL.Scheme == "http" || parsedURL.Scheme == "https") && !isProxyConfigured {
-		b.sendError(replier, geminiURL, "HTTP/HTTPS URLs require a proxy to be configured in Settings")
+		b.sendError(replier, geminiURL, "HTTP/HTTPS URLs require a proxy to be configured in Settings", gen)
 		return
 	}
 
@@ -1634,10 +1943,10 @@ func (b *GeminiBackend) fetchGeminiPageWithRedirectCount(replier *BackendReplier
 		if parsedURL.Path == "/test-links.gmi" {
 			content, err := os.ReadFile("test-links.gmi")
 			if err != nil {
-				b.sendError(replier, geminiURL, fmt.Sprintf("Failed to read test file: %v", err))
+				b.sendError(replier, geminiURL, fmt.Sprintf("Failed to read test file: %v", err), gen)
 				return
 			}
-			b.sendResponse(replier, geminiURL, string(content))
+			b.sendResponse(replier, geminiURL, string(content), gen)
 			return
 		}
 	}
@@ -1653,51 +1962,27 @@ func (b *GeminiBackend) fetchGeminiPageWithRedirectCount(replier *BackendReplier
 		}
 	}
 
-	// Create TLS connection
-	// For Gemini protocol, we need to handle self-signed certificates properly
-	// Many Gemini servers use self-signed certificates, which is acceptable in this protocol
-	// We'll implement proper certificate verification that allows self-signed certs
+	// Create TLS connection.
+	// Gemini has no CA system: servers use self-signed certificates and the
+	// client is expected to pin the first fingerprint it sees for a host and
+	// complain when it changes (trust on first use). verifyCertificate does
+	// that, plus the expiry check and the per-host user bypass.
+	host := parsedURL.Hostname()
 	config := &tls.Config{
-		InsecureSkipVerify: true, // We'll do our own verification
-		ServerName:         parsedURL.Hostname(),
+		InsecureSkipVerify: true, // verification is done in VerifyPeerCertificate
+		ServerName:         host,
 		NextProtos:         []string{"gemini"},
 		Certificates:       certificates, // Use client certificate if available
 		VerifyPeerCertificate: func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
-			// Parse the certificate
 			if len(rawCerts) == 0 {
 				return fmt.Errorf("no certificates provided")
 			}
-
 			cert, err := x509.ParseCertificate(rawCerts[0])
 			if err != nil {
 				return fmt.Errorf("failed to parse certificate: %v", err)
 			}
-
-			// For Gemini, we accept self-signed certificates as valid
-			// We're not trying to verify the identity of the server, just establish a secure connection
-			// The actual security comes from the user verifying the certificate fingerprint out-of-band
-			// This is the standard approach in the Gemini protocol
-
-			// Check if certificate validation should be bypassed for this host
-			if b.isBypassedURL(geminiURL) {
-				// Bypass certificate validation
-				return nil
-			}
-
-			// Check basic certificate validity (not expired, etc.)
-			// But don't enforce strict hostname verification as many Gemini servers
-			// use legacy certificates with CN only
-			currentTime := time.Now()
-			if currentTime.Before(cert.NotBefore) {
-				return fmt.Errorf("certificate not yet valid")
-			}
-			if currentTime.After(cert.NotAfter) {
-				return fmt.Errorf("certificate has expired")
-			}
-
-			// Certificate is valid - in Gemini protocol, this is sufficient
-			// Hostname verification is optional and often fails with self-signed certs
-			return nil
+			fingerprint := fmt.Sprintf("%x", sha256.Sum256(cert.Raw))
+			return b.verifyCertificate(host, fingerprint, cert, b.isBypassedURL(geminiURL))
 		},
 	}
 
@@ -1717,17 +2002,29 @@ func (b *GeminiBackend) fetchGeminiPageWithRedirectCount(replier *BackendReplier
 	// Establish connection
 	conn, err = tls.DialWithDialer(&net.Dialer{Timeout: 10 * time.Second}, "tcp", targetHost, config)
 	if err != nil {
+		// A changed certificate needs the user's confirmation, not a generic error.
+		var mismatch *knownHostsError
+		if errors.As(err, &mismatch) {
+			b.sendCertificateChanged(replier, geminiURL, mismatch, gen)
+			return
+		}
 		// Check if this is a certificate expiration error
 		errStr := err.Error()
 		if strings.Contains(errStr, "certificate has expired") {
 			// Send certificate expired message to frontend
-			b.sendCertificateExpired(replier, geminiURL, errStr)
+			b.sendCertificateExpired(replier, geminiURL, errStr, gen)
 			return
 		}
-		b.sendError(replier, geminiURL, fmt.Sprintf("Connection failed: %v", err))
+		b.sendError(replier, geminiURL, fmt.Sprintf("Connection failed: %v", err), gen)
 		return
 	}
 	defer conn.Close()
+
+	// Bound the whole exchange so a stalled server cannot hang the request forever.
+	if err := conn.SetDeadline(time.Now().Add(requestTimeout)); err != nil {
+		b.sendError(replier, geminiURL, fmt.Sprintf("Failed to set deadline: %v", err), gen)
+		return
+	}
 
 	// Send request
 	var request string
@@ -1741,19 +2038,24 @@ func (b *GeminiBackend) fetchGeminiPageWithRedirectCount(replier *BackendReplier
 	}
 	_, err = conn.Write([]byte(request))
 	if err != nil {
-		b.sendError(replier, geminiURL, fmt.Sprintf("Failed to send request: %v", err))
+		b.sendError(replier, geminiURL, fmt.Sprintf("Failed to send request: %v", err), gen)
 		return
 	}
 
-	// Read response
-	response, err := io.ReadAll(conn)
+	// Read response, capped so a huge page cannot exhaust memory or exceed
+	// the single AppLoad message limit.
+	response, err := io.ReadAll(io.LimitReader(conn, maxResponseSize+1))
 	if err != nil {
-		b.sendError(replier, geminiURL, fmt.Sprintf("Failed to read response: %v", err))
+		b.sendError(replier, geminiURL, fmt.Sprintf("Failed to read response: %v", err), gen)
+		return
+	}
+	if len(response) > maxResponseSize {
+		b.sendError(replier, geminiURL, fmt.Sprintf("Response too large (limit %d MB)", maxResponseSize/(1024*1024)), gen)
 		return
 	}
 
 	if len(response) < 3 {
-		b.sendError(replier, geminiURL, "Invalid response from server")
+		b.sendError(replier, geminiURL, "Invalid response from server", gen)
 		return
 	}
 
@@ -1773,13 +2075,13 @@ func (b *GeminiBackend) fetchGeminiPageWithRedirectCount(replier *BackendReplier
 			// Handle relative redirects
 			baseURL, err := url.Parse(geminiURL)
 			if err != nil {
-				b.sendError(replier, geminiURL, fmt.Sprintf("Failed to parse base URL for redirect: %v", err))
+				b.sendError(replier, geminiURL, fmt.Sprintf("Failed to parse base URL for redirect: %v", err), gen)
 				return
 			}
 
 			redirectURLParsed, err := baseURL.Parse(redirectURL)
 			if err != nil {
-				b.sendError(replier, geminiURL, fmt.Sprintf("Failed to resolve relative redirect URL: %v", err))
+				b.sendError(replier, geminiURL, fmt.Sprintf("Failed to resolve relative redirect URL: %v", err), gen)
 				return
 			}
 
@@ -1787,7 +2089,8 @@ func (b *GeminiBackend) fetchGeminiPageWithRedirectCount(replier *BackendReplier
 		}
 
 		// Follow the redirect by making a new request with incremented redirect count
-		b.fetchGeminiPageWithRedirectCount(replier, redirectURL, redirectCount+1)
+		// (same request generation, it is still the same navigation).
+		b.fetchGeminiPageWithRedirectCount(replier, redirectURL, redirectCount+1, gen)
 		return
 	}
 
@@ -1795,11 +2098,11 @@ func (b *GeminiBackend) fetchGeminiPageWithRedirectCount(replier *BackendReplier
 	switch statusLine {
 	case "10":
 		// Input required
-		b.sendInputRequest(replier, geminiURL, content, false)
+		b.sendInputRequest(replier, geminiURL, content, false, gen)
 		return
 	case "11":
 		// Sensitive input required
-		b.sendInputRequest(replier, geminiURL, content, true)
+		b.sendInputRequest(replier, geminiURL, content, true, gen)
 		return
 	case "20":
 		// Success - text/gemini or other content types.
@@ -1807,7 +2110,7 @@ func (b *GeminiBackend) fetchGeminiPageWithRedirectCount(replier *BackendReplier
 		// possible binary payload into strings.
 		firstLine := firstLineOf(rawContent)
 		if strings.HasPrefix(firstLine, "image/") {
-			b.serveImageContent(replier, geminiURL, firstLine, rawContent)
+			b.serveImageContent(replier, geminiURL, firstLine, rawContent, gen)
 			return
 		}
 		// Filter out the MIME type line if present (first line containing ";" or "text/gemini")
@@ -1818,36 +2121,39 @@ func (b *GeminiBackend) fetchGeminiPageWithRedirectCount(replier *BackendReplier
 				content = strings.Join(lines[1:], "\n")
 			}
 		}
-		b.sendResponse(replier, geminiURL, content)
+		b.sendResponse(replier, geminiURL, content, gen)
 	case "21":
 		// Success - other MIME type (including images)
 		mimeType := firstLineOf(rawContent)
 
 		// Check if this is an image MIME type
 		if strings.HasPrefix(mimeType, "image/") {
-			b.serveImageContent(replier, geminiURL, mimeType, rawContent)
+			b.serveImageContent(replier, geminiURL, mimeType, rawContent, gen)
 			return
 		}
 		// For other binary content, send a notification (specific message for
 		// known types this device cannot display)
-		b.sendResponse(replier, geminiURL, unsupportedContentMessage(mimeType))
+		b.sendResponse(replier, geminiURL, unsupportedContentMessage(mimeType), gen)
 	case "60":
 		// Client certificate required
-		b.sendCertificateSelectRequest(replier, geminiURL, "Client certificate required", content)
+		b.sendCertificateSelectRequest(replier, geminiURL, "Client certificate required", content, gen)
 	case "61":
 		// Temporary certificate required
-		b.sendCertificateSelectRequest(replier, geminiURL, "Temporary certificate required", content)
+		b.sendCertificateSelectRequest(replier, geminiURL, "Temporary certificate required", content, gen)
 	case "62":
 		// Authorized certificate required
-		b.sendCertificateSelectRequest(replier, geminiURL, "Authorized certificate required", content)
+		b.sendCertificateSelectRequest(replier, geminiURL, "Authorized certificate required", content, gen)
 	default:
 		// Error status
-		b.sendError(replier, geminiURL, fmt.Sprintf("Server returned status %s: %s", statusLine, content))
+		b.sendError(replier, geminiURL, fmt.Sprintf("Server returned status %s: %s", statusLine, content), gen)
 	}
 }
 
 // sendResponse sends a successful response to the frontend
-func (b *GeminiBackend) sendResponse(replier *BackendReplier, url, content string) {
+func (b *GeminiBackend) sendResponse(replier *BackendReplier, url, content string, gen uint64) {
+	if b.stale(gen) {
+		return
+	}
 	response := GeminiResponse{
 		Success: true,
 		URL:     url,
@@ -1865,7 +2171,10 @@ func (b *GeminiBackend) sendResponse(replier *BackendReplier, url, content strin
 }
 
 // sendError sends an error response to the frontend
-func (b *GeminiBackend) sendError(replier *BackendReplier, url, errorMsg string) {
+func (b *GeminiBackend) sendError(replier *BackendReplier, url, errorMsg string, gen uint64) {
+	if b.stale(gen) {
+		return
+	}
 	response := GeminiResponse{
 		Success: false,
 		URL:     url,
@@ -1883,7 +2192,10 @@ func (b *GeminiBackend) sendError(replier *BackendReplier, url, errorMsg string)
 }
 
 // sendCertificateExpired sends a certificate expired notification to the frontend
-func (b *GeminiBackend) sendCertificateExpired(replier *BackendReplier, url, errorMsg string) {
+func (b *GeminiBackend) sendCertificateExpired(replier *BackendReplier, url, errorMsg string, gen uint64) {
+	if b.stale(gen) {
+		return
+	}
 	response := GeminiResponse{
 		Success: false,
 		URL:     url,
@@ -2026,23 +2338,29 @@ func unsupportedContentMessage(mimeType string) string {
 
 // serveImageContent extracts binary image data (everything after the MIME
 // type line) and hands it to handleImageContent as raw bytes.
-func (b *GeminiBackend) serveImageContent(replier *BackendReplier, geminiURL, mimeType string, rawContent []byte) {
+func (b *GeminiBackend) serveImageContent(replier *BackendReplier, geminiURL, mimeType string, rawContent []byte, gen uint64) {
+	if b.stale(gen) {
+		return
+	}
 	firstNewline := bytes.IndexByte(rawContent, '\n')
 	if firstNewline != -1 && firstNewline < len(rawContent)-1 {
-		b.handleImageContent(replier, geminiURL, mimeType, rawContent[firstNewline+1:])
+		b.handleImageContent(replier, geminiURL, mimeType, rawContent[firstNewline+1:], gen)
 		return
 	}
 	// No data after the MIME type line
-	b.handleImageContent(replier, geminiURL, mimeType, nil)
+	b.handleImageContent(replier, geminiURL, mimeType, nil, gen)
 }
 
 // handleImageContent processes binary image content by saving it to a temporary file
 // and sending a reference to the frontend
-func (b *GeminiBackend) handleImageContent(replier *BackendReplier, geminiURL, mimeType string, rawData []byte) {
+func (b *GeminiBackend) handleImageContent(replier *BackendReplier, geminiURL, mimeType string, rawData []byte, gen uint64) {
+	if b.stale(gen) {
+		return
+	}
 	// Create a temporary file for the image
-	tmpFile, err := ioutil.TempFile("", "gemini-image-*.tmp")
+	tmpFile, err := os.CreateTemp("", "gemini-image-*.tmp")
 	if err != nil {
-		b.sendImageError(replier, geminiURL, fmt.Sprintf("Failed to create temp file for image: %v", err))
+		b.sendImageError(replier, geminiURL, fmt.Sprintf("Failed to create temp file for image: %v", err), gen)
 		return
 	}
 	defer tmpFile.Close()
@@ -2051,7 +2369,7 @@ func (b *GeminiBackend) handleImageContent(replier *BackendReplier, geminiURL, m
 	if len(rawData) > 0 {
 		if _, err := tmpFile.Write(rawData); err != nil {
 			os.Remove(tmpFile.Name()) // Clean up the temp file
-			b.sendImageError(replier, geminiURL, fmt.Sprintf("Failed to write image data: %v", err))
+			b.sendImageError(replier, geminiURL, fmt.Sprintf("Failed to write image data: %v", err), gen)
 			return
 		}
 	}
@@ -2068,7 +2386,7 @@ func (b *GeminiBackend) handleImageContent(replier *BackendReplier, geminiURL, m
 	jsonResponse, err := json.Marshal(response)
 	if err != nil {
 		os.Remove(tmpFile.Name()) // Clean up the temp file
-		b.sendImageError(replier, geminiURL, fmt.Sprintf("Failed to prepare image response: %v", err))
+		b.sendImageError(replier, geminiURL, fmt.Sprintf("Failed to prepare image response: %v", err), gen)
 		return
 	}
 
@@ -2079,7 +2397,10 @@ func (b *GeminiBackend) handleImageContent(replier *BackendReplier, geminiURL, m
 }
 
 // sendImageError sends an error response specifically for image handling
-func (b *GeminiBackend) sendImageError(replier *BackendReplier, url, errorMsg string) {
+func (b *GeminiBackend) sendImageError(replier *BackendReplier, url, errorMsg string, gen uint64) {
+	if b.stale(gen) {
+		return
+	}
 	response := ImageResponse{
 		Success: false,
 		URL:     url,
@@ -2118,6 +2439,7 @@ func main() {
 	backend := &GeminiBackend{
 		certificateManager: certificateManager,
 		settingsManager:    settingsManager,
+		knownHosts:         NewKnownHosts(filepath.Join(certificateManager.certDir, "known_hosts.json")),
 		bypassedURLs:       make(map[string]bool),
 	}
 

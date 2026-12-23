@@ -13,6 +13,7 @@
         <file>ui/HttpLinkDialog.qml</file>
         <file>ui/HomepageNotSetDialog.qml</file>
         <file>ui/CertificateExpiredDialog.qml</file>
+        <file>ui/CertificateChangedDialog.qml</file>
         <file>ui/ErrorDialog.qml</file>
         <file>ui/URLInputModal.qml</file>
         <file>ui/GeminiBaseElement.qml</file>

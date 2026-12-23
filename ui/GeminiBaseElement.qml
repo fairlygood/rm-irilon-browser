@@ -23,13 +23,4 @@ Item {
             
     }
 
-    MouseArea {
-        anchors.fill: parent
-        cursorShape: url ? Qt.PointingHandCursor : Qt.ArrowCursor
-        onClicked: {
-            if (url) {
-                clicked(url)
-            }
-        }
-    }
 }

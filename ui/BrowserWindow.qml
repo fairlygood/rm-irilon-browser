@@ -23,6 +23,7 @@ Rectangle {
     property bool canGoForward: false
     property string currentPageContent: "Welcome to the Gemini Browser!\n\nEnter a Gemini URL above to begin browsing."
     property var lastClickedElement: null  // Store the link element that was clicked for inline image insertion
+    property var bookmarks: []             // Owned by main.qml; passed down to the bookmarks page
 
     // Returns true when a URL may be navigated to. HTTP(S) URLs are only
     // navigable when a proxy is configured; otherwise the http-link dialog is
@@ -195,10 +196,7 @@ Rectangle {
             id: urlBar
             Layout.fillWidth: true
             visible: !browserWindow.showSettingsPage && !browserWindow.showBookmarksPage
-            onVisibleChanged: {
-                    
-            }
-            scaleFactor: parent.scaleFactor || 2.0
+            scaleFactor: browserWindow.scaleFactor || 2.0
             currentUrl: browserWindow.currentUrl || ""
             showSettingsPage: browserWindow.showSettingsPage || false
             canGoBack: browserWindow.canGoBack
@@ -207,7 +205,7 @@ Rectangle {
 
             onUrlSubmitted: (url) => {
                 if (!browserWindow.shouldNavigate(url)) return
-                browserWindow.currentUrl = url
+                // main.qml owns the URL; onUrlChanged records history and fetches
                 browserWindow.urlChanged(url)
             }
 
@@ -233,52 +231,44 @@ Rectangle {
             id: contentArea
             Layout.fillWidth: true
             Layout.fillHeight: true
-            scaleFactor: parent.scaleFactor || 2.0
-            globalTextSize: parent.globalTextSize || 18
-            globalPadding: parent.globalPadding || 30
-            showSettingsPage: parent.showSettingsPage || false
-            currentUrl: parent.currentUrl || ""
-            currentPageContent: parent.currentPageContent
+            scaleFactor: browserWindow.scaleFactor || 2.0
+            globalTextSize: browserWindow.globalTextSize || 18
+            globalPadding: browserWindow.globalPadding || 30
+            showSettingsPage: browserWindow.showSettingsPage || false
+            showBookmarksPage: browserWindow.showBookmarksPage || false
+            currentUrl: browserWindow.currentUrl || ""
+            currentPageContent: browserWindow.currentPageContent
+            bookmarks: browserWindow.bookmarks
 
-            onShowSettingsPageChanged: {
-                    
-            }
-                        onUrlClicked: (url, element) => {
+            onUrlClicked: (url, element) => {
                 // Resolve relative URLs before navigating
                 var resolvedUrl = browserWindow.resolveUrl(url, browserWindow.currentUrl);
                 if (!browserWindow.shouldNavigate(resolvedUrl)) return
                 // Store the clicked element for inline image insertion
                 browserWindow.lastClickedElement = element;
-                browserWindow.currentUrl = resolvedUrl;  // Update the current URL
+                // main.qml owns the URL; onUrlChanged records history and fetches
                 browserWindow.urlChanged(resolvedUrl);
             }
-                        onCertificateGenerationRequested: (commonName) => {
-                    
+            onCertificateGenerationRequested: (commonName) => {
                 generateCertificateRequested(commonName)
             }
             onCertificateDeletionRequested: (fingerprint) => {
-                    
                 deleteCertificateRequested(fingerprint)
             }
             onAssociationDeletionRequested: (domain) => {
-                    
                 deleteAssociationRequested(domain)
             }
             onDeleteBookmarkRequested: (url) => {
-                    
                 // Send to backend to delete the bookmark
                 endpoint.sendMessage(202, url) // BOOKMARK_REMOVE
             }
             onCertificateListRequested: {
-                    
                 listCertificatesRequested()
             }
             onAssociationListRequested: {
-                    
                 listAssociationsRequested()
             }
             onSaveSettingsRequested: (settings) => {
-                    
                 // Send settings to backend
                 endpoint.sendMessage(702, JSON.stringify(settings)) // SETTINGS_SAVE
             }
@@ -301,7 +291,6 @@ Rectangle {
 
         onUrlSubmitted: (url) => {
             if (!browserWindow.shouldNavigate(url)) return
-            browserWindow.currentUrl = url
             browserWindow.urlChanged(url)
         }
     }

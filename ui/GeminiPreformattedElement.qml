@@ -41,13 +41,4 @@ GeminiBaseElement {
         }
     }
 
-    MouseArea {
-        anchors.fill: parent
-        cursorShape: Qt.ArrowCursor
-        onClicked: {
-            if (parent.url) {
-                parent.clicked(parent.url)
-            }
-        }
-    }
 }

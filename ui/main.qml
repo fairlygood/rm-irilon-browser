@@ -42,7 +42,6 @@ Rectangle {
             }
         }
         isBookmarked = bookmarked;
-        browserWindow.isBookmarked = bookmarked;
     }
 
     onBookmarksChanged: {
@@ -57,7 +56,6 @@ Rectangle {
             }
         }
         isBookmarked = bookmarked;
-        browserWindow.isBookmarked = bookmarked;
     }
 
     onShowSettingsPageChanged: {
@@ -117,7 +115,6 @@ Rectangle {
                             pendingNewEntry = ""
                             lastShownUrl = response.url
                             currentUrl = response.url
-                            browserWindow.currentUrl = response.url
                             var imageContent = "image/" + (response.mimeType || "unknown") + "\n" + response.imagePath;
                             browserWindow.updateContent(imageContent)
                         }
@@ -127,30 +124,32 @@ Rectangle {
                     if (response.success) {
                         currentUrl = response.url
 
-                        // Record the loaded page unless it's the page already at the
-                        // current history slot. Back/forward/home/refresh re-fetch a
-                        // URL that is already positioned in the stack; treating such
-                        // a response as a brand-new page would append a duplicate
-                        // entry and silently truncate the forward history.
-                        var atCurrentSlot = historyIndex >= 0 && historyIndex < history.length &&
-                                            history[historyIndex] === response.url
-                        if (!atCurrentSlot && (history.length === 0 || history[history.length - 1] !== response.url)) {
-                            // Remove forward history if we're navigating to a new URL
-                            if (historyIndex < history.length - 1 && historyIndex >= 0) {
-                                history = history.slice(0, historyIndex + 1)
+                        // Resolve the optimistic history entry made when the
+                        // navigation started. On a redirect response.url differs
+                        // from the requested URL, so replace the entry rather
+                        // than adding a second one.
+                        if (pendingNewEntry !== "") {
+                            if (history.length > 0 && history[history.length - 1] === pendingNewEntry) {
+                                history[history.length - 1] = response.url
+                                historyIndex = history.length - 1
                             }
-                            history.push(response.url)
-                            historyIndex = history.length - 1
+                            pendingNewEntry = ""
+                        } else if (historyIndex < 0 || historyIndex >= history.length ||
+                                   history[historyIndex] !== response.url) {
+                            // A navigation that did not go through onUrlChanged
+                            // (e.g. the homepage loaded at startup).
+                            if (history.length === 0 || history[history.length - 1] !== response.url) {
+                                if (historyIndex < history.length - 1 && historyIndex >= 0) {
+                                    history = history.slice(0, historyIndex + 1)
+                                }
+                                history.push(response.url)
+                                historyIndex = history.length - 1
+                            }
                         }
 
                         // Update content in ContentArea through BrowserWindow
                         // (note: image responses arrive separately as type 151)
-                        browserWindow.currentUrl = response.url
                         browserWindow.updateContent(response.content || "No content available")
-                        // The ContentRenderer in ContentArea will handle the content display
-                        // Mark the successfully displayed page and end any pending
-                        // optimistic history entry for this navigation attempt.
-                        pendingNewEntry = ""
                         lastShownUrl = response.url
                         // No click context carries over into a freshly loaded page
                         browserWindow.lastClickedElement = null
@@ -162,7 +161,7 @@ Rectangle {
                         // A failed page navigation must not leave the URL bar on a
                         // page that isn't shown. Restore the last successfully
                         // displayed page and repair the history state.
-                        if (response.url && response.url === browserWindow.currentUrl) {
+                        if (response.url && response.url === currentUrl) {
                             // Drop the optimistic entry appended for this attempt
                             if (pendingNewEntry === response.url) {
                                 pendingNewEntry = ""
@@ -171,7 +170,6 @@ Rectangle {
                                     history.pop()
                                 }
                             }
-                            browserWindow.currentUrl = lastShownUrl
                             currentUrl = lastShownUrl
                             if (history.length === 0) {
                                 historyIndex = -1
@@ -212,7 +210,6 @@ Rectangle {
                                                         // Load homepage automatically if available (only on initial load)
                             if (homepageUrl && currentUrl === "") {
                                 currentUrl = homepageUrl
-                                browserWindow.currentUrl = homepageUrl
                                 endpoint.sendMessage(1, homepageUrl) // GEMINI_REQUEST
                             }
                         }
@@ -239,6 +236,15 @@ Rectangle {
                     certificateSelectDialog.certSelectUrl = request.url || ""
                     certificateSelectDialog.certificates = request.certificates || []
                     certificateSelectDialog.visible = true
+                } else if (type === 614) {  // CERTIFICATE_ASSOCIATIONS (no page reload)
+                    var response = JSON.parse(contents)
+                    if (response.success) {
+                        var assocs = response.associations
+                        if (assocs === undefined) {
+                            assocs = {}
+                        }
+                        browserWindow.updateCertificateAssociations(assocs)
+                    }
                 } else if (type === 607) {  // CERTIFICATE_ASSOCIATION_UPDATE
                     var response = JSON.parse(contents)
                     if (response.success) {
@@ -252,6 +258,13 @@ Rectangle {
                     if (currentUrl && currentUrl !== "") {
                         endpoint.sendMessage(1, currentUrl) // GEMINI_REQUEST
                     }
+                } else if (type === 612) {  // CERTIFICATE_CHANGED
+                    var response = JSON.parse(contents)
+                    certificateChangedDialog.changedUrl = (response && response.url) || ""
+                    certificateChangedDialog.host = (response && response.host) || ""
+                    certificateChangedDialog.oldFingerprint = (response && response.oldFingerprint) || ""
+                    certificateChangedDialog.newFingerprint = (response && response.newFingerprint) || ""
+                    certificateChangedDialog.visible = true
                 } else if (type === 610) {  // CERTIFICATE_EXPIRED
                     var response = JSON.parse(contents)
                     certificateExpiredDialog.expiredUrl = (response && response.url) || currentUrl || ""
@@ -273,6 +286,7 @@ Rectangle {
         proxyUrl: parent.proxyUrl
         proxyPort: parent.proxyPort
         isBookmarked: parent.isBookmarked
+        bookmarks: parent.bookmarks
         showSettingsPage: false
         canGoBack: mainWindow.historyIndex > 0
         canGoForward: mainWindow.historyIndex < mainWindow.history.length - 1
@@ -294,15 +308,15 @@ Rectangle {
         }
 
         onUrlChanged: (url) => {
-            // The URL bar shows the target immediately (optimistically); the
-            // root currentUrl only moves when a page actually loads.
-            browserWindow.currentUrl = url
+            // Single owner of navigation state: mainWindow displays the target
+            // immediately (optimistically) and records one history entry; the
+            // GEMINI_RESPONSE handler then finalises it (e.g. redirect target).
+            mainWindow.currentUrl = url
             // Skip history for image URLs - they're not pages
-            var isImage = isImageUrl(url);
+            var isImage = browserWindow.isImageUrl(url);
             if (isImage) {
+                mainWindow.pendingNewEntry = "";
             } else {
-                // Add to history if not already there (only for new URLs, not navigation)
-                // Check if this URL change is due to navigation (URL already exists in history)
                 var isNavigation = false;
                 var navigationIndex = -1;
                 for (var i = 0; i < mainWindow.history.length; i++) {
@@ -316,6 +330,7 @@ Rectangle {
                 if (isNavigation) {
                     // Update historyIndex to point to the navigated URL
                     mainWindow.historyIndex = navigationIndex;
+                    mainWindow.pendingNewEntry = "";
                 } else if (mainWindow.history.length === 0 || mainWindow.history[mainWindow.history.length - 1] !== url) {
                     // Remove forward history if we're navigating to a new URL
                     if (mainWindow.historyIndex < mainWindow.history.length - 1 && mainWindow.historyIndex >= 0) {
@@ -325,6 +340,8 @@ Rectangle {
                     mainWindow.historyIndex = mainWindow.history.length - 1
                     // Remember the optimistic entry so a failed fetch can roll it back
                     mainWindow.pendingNewEntry = url
+                } else {
+                    mainWindow.pendingNewEntry = "";
                 }
             }
             // Send message to backend to fetch the page
@@ -335,8 +352,9 @@ Rectangle {
             // Handle back navigation
             if (mainWindow.historyIndex > 0) {
                 mainWindow.historyIndex--;
+                mainWindow.pendingNewEntry = "";
                 var previousUrl = mainWindow.history[mainWindow.historyIndex];
-                browserWindow.currentUrl = previousUrl;
+                mainWindow.currentUrl = previousUrl;
                 // Send message to backend to fetch the page
                 endpoint.sendMessage(1, previousUrl) // GEMINI_REQUEST
             }
@@ -346,8 +364,9 @@ Rectangle {
             // Handle forward navigation
             if (mainWindow.historyIndex < mainWindow.history.length - 1) {
                 mainWindow.historyIndex++;
+                mainWindow.pendingNewEntry = "";
                 var nextUrl = mainWindow.history[mainWindow.historyIndex];
-                browserWindow.currentUrl = nextUrl;
+                mainWindow.currentUrl = nextUrl;
                 // Send message to backend to fetch the page
                 endpoint.sendMessage(1, nextUrl) // GEMINI_REQUEST
             }
@@ -358,7 +377,8 @@ Rectangle {
             if (homepageUrl) {
                 // An http(s) homepage still needs a configured proxy
                 if (!browserWindow.shouldNavigate(homepageUrl)) return
-                browserWindow.currentUrl = homepageUrl;
+                mainWindow.pendingNewEntry = "";
+                mainWindow.currentUrl = homepageUrl;
                 // Send message to backend to fetch the homepage
                 endpoint.sendMessage(1, homepageUrl) // GEMINI_REQUEST
             } else {
@@ -518,6 +538,20 @@ Rectangle {
         id: homepageNotSetDialog
         scaleFactor: parent.scaleFactor
         visible: false
+    }
+
+    // Certificate changed (TOFU mismatch) dialog
+    CertificateChangedDialog {
+        id: certificateChangedDialog
+        scaleFactor: parent.scaleFactor
+        visible: false
+
+        onTrustNew: (url, fingerprint) => {
+            certificateChangedDialog.visible = false
+            // Record the new fingerprint for the host, then reload the page
+            endpoint.sendMessage(613, JSON.stringify({"url": url, "fingerprint": fingerprint})) // CERTIFICATE_TRUST_NEW
+            endpoint.sendMessage(1, url) // GEMINI_REQUEST
+        }
     }
 
     // Error dialog

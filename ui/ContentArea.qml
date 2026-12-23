@@ -6,9 +6,6 @@ Rectangle {
     id: contentArea
     color: "#ffffff"
 
-    Component.onCompleted: {
-    }
-
     // Properties
     property real scaleFactor: 2.0
     property int globalTextSize: 18
@@ -17,23 +14,7 @@ Rectangle {
     property bool showBookmarksPage: false
     property string currentUrl: ""
     property string currentPageContent: "Welcome to the Gemini Browser!\n\nEnter a Gemini URL above to begin browsing."
-
-    onCurrentPageContentChanged: {
-    }
-
-    onShowSettingsPageChanged: {
-        // Notify parent of the change
-        if (browserWindow && browserWindow.showSettingsPage !== showSettingsPage) {
-            browserWindow.showSettingsPage = showSettingsPage
-        }
-    }
-
-    onShowBookmarksPageChanged: {
-        // Notify parent of the change
-        if (browserWindow && browserWindow.showBookmarksPage !== showBookmarksPage) {
-            browserWindow.showBookmarksPage = showBookmarksPage
-        }
-    }
+    property var bookmarks: []
 
     // Signals
     signal urlClicked(string url, var element)
@@ -50,8 +31,29 @@ Rectangle {
 
     function updateContent(content) {
         currentPageContent = content
-        // Reset scroll position to top when new content is loaded
-        mainContentScrollView.ScrollBar.vertical.position = 0.0
+        // Reset scroll position to top when new content is loaded. Deferred so
+        // it runs after the new content has been laid out and the flickable's
+        // contentHeight reflects it.
+        scrollToTop()
+    }
+
+    function scrollToTop() {
+        Qt.callLater(function() {
+            mainContentFlick.contentY = 0
+            mainContentFlick.returnToBounds()
+        })
+    }
+
+    // Move the page up (direction -1) or down (direction +1) by most of a
+    // screen. The flickable is not interactive: each tap is a single jump, so
+    // e-ink gets one paint per page turn instead of a continuous flick.
+    function scrollByPage(direction) {
+        var maxY = Math.max(0, mainContentFlick.contentHeight - mainContentFlick.height)
+        var step = Math.round(mainContentFlick.height * 0.9)
+        var y = Math.max(0, Math.min(maxY, mainContentFlick.contentY + direction * step))
+        if (y !== mainContentFlick.contentY) {
+            mainContentFlick.contentY = y
+        }
     }
 
     function appendInlineImage(mimeType, imagePath, insertAfterElement, imageUrl) {
@@ -61,7 +63,6 @@ Rectangle {
     }
 
     function updateSettingsPage(settings) {
-            
         // Update local globalPadding and globalTextSize to affect content rendering
         if (settings.padding !== undefined) {
             globalPadding = settings.padding
@@ -104,7 +105,7 @@ Rectangle {
         id: settingsPage
         anchors.fill: parent
         visible: showSettingsPage
-        scaleFactor: parent.scaleFactor
+        scaleFactor: contentArea.scaleFactor
 
         onBackClicked: browserWindow.showSettingsPage = false
         onSaveSettings: (settings) => {
@@ -121,11 +122,9 @@ Rectangle {
             associationDeletionRequested(domain)
         }
         onRequestCertificateList: {
-                
             certificateListRequested()
         }
         onRequestAssociationList: {
-                
             associationListRequested()
         }
     }
@@ -135,12 +134,11 @@ Rectangle {
         id: bookmarksPage
         anchors.fill: parent
         visible: showBookmarksPage
-        scaleFactor: parent.scaleFactor
-        bookmarks: parent.parent.parent.bookmarks || []
+        scaleFactor: contentArea.scaleFactor
+        bookmarks: contentArea.bookmarks
 
         onBackClicked: browserWindow.showBookmarksPage = false
         onDeleteBookmark: (url) => {
-            // Emit signal to parent to handle the backend communication
             deleteBookmarkRequested(url)
         }
         onOpenBookmark: (url) => {
@@ -148,16 +146,17 @@ Rectangle {
             // blocked the dialog is shown and the bookmarks page stays open
             if (!browserWindow.shouldNavigate(url)) return
             // Navigate to the bookmark URL
-            browserWindow.currentUrl = url
             browserWindow.urlChanged(url)
             // Hide bookmarks page
             browserWindow.showBookmarksPage = false
         }
     }
 
-    // Main content area (shown when neither bookmarks nor settings page is visible)
-    ScrollView {
-        id: mainContentScrollView
+    // Main content area (shown when neither bookmarks nor settings page is visible).
+    // Not interactive on purpose: page turns are discrete jumps via the tap
+    // zones, which avoids flick animations and overscroll on e-ink.
+    Flickable {
+        id: mainContentFlick
         anchors.fill: parent
         anchors.leftMargin: globalPadding * scaleFactor
         anchors.rightMargin: globalPadding * scaleFactor
@@ -165,14 +164,14 @@ Rectangle {
         anchors.bottomMargin: globalPadding
         visible: !showSettingsPage && !showBookmarksPage
         clip: true
-
-        // Enable touch scrolling
-        ScrollBar.vertical.policy: ScrollBar.AlwaysOff
-        ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+        interactive: false
+        boundsBehavior: Flickable.StopAtBounds
+        contentWidth: width
+        contentHeight: contentRenderer.height
 
         ContentRenderer {
             id: contentRenderer
-            width: mainContentScrollView.width
+            width: mainContentFlick.width
             content: contentArea.currentPageContent || "Welcome to the Gemini Browser!\n\nEnter a Gemini URL above to begin browsing."
             scaleFactor: contentArea.scaleFactor || 2.0
             textSize: contentArea.globalTextSize || 18
@@ -180,59 +179,26 @@ Rectangle {
         }
     }
 
-    // Left tap area for scrolling up (back) - much smaller to avoid interfering with links
+    // Left tap zone for the previous page, sized to the outer margin so it
+    // never covers page content or links.
     MouseArea {
+        id: leftTapZone
         anchors.left: parent.left
         anchors.top: parent.top
         anchors.bottom: parent.bottom
-        width: 80  // Fixed width of 80 pixels
+        width: Math.max(40, Math.round(globalPadding * scaleFactor))
         visible: !showSettingsPage && !showBookmarksPage
-
-        // Visual indicator for the tap zone
-        Rectangle {
-            anchors.fill: parent
-            color: "transparent"
-        }
-
-        onClicked: {
-            // Move content up by roughly one page
-            var currentPosition = mainContentScrollView.ScrollBar.vertical.position
-            var pageSize = mainContentScrollView.ScrollBar.vertical.size
-            var scrollStep = pageSize * 0.85  // Scroll by roughly one page (95% of visible area)
-            var newPosition = currentPosition - scrollStep
-
-            // Ensure we don't scroll beyond the beginning (position ranges from 0.0 to 1.0)
-            newPosition = Math.max(newPosition, 0.0)
-
-            mainContentScrollView.ScrollBar.vertical.position = newPosition
-        }
+        onClicked: scrollByPage(-1)
     }
 
-    // Right tap area for scrolling down (forward) - much smaller to avoid interfering with links
+    // Right tap zone for the next page.
     MouseArea {
+        id: rightTapZone
         anchors.right: parent.right
         anchors.top: parent.top
         anchors.bottom: parent.bottom
-        width: 80  // Fixed width of 80 pixels
+        width: Math.max(40, Math.round(globalPadding * scaleFactor))
         visible: !showSettingsPage && !showBookmarksPage
-
-        // Visual indicator for the tap zone
-        Rectangle {
-            anchors.fill: parent
-            color: "transparent"
-        }
-
-        onClicked: {
-            // Move content down by roughly one page
-            var currentPosition = mainContentScrollView.ScrollBar.vertical.position
-            var pageSize = mainContentScrollView.ScrollBar.vertical.size
-            var scrollStep = pageSize * 0.85  // Scroll by roughly one page (95% of visible area)
-            var newPosition = currentPosition + scrollStep
-
-            // Ensure we don't scroll beyond the end (position ranges from 0.0 to 1.0)
-            newPosition = Math.min(newPosition, 1.0)
-
-            mainContentScrollView.ScrollBar.vertical.position = newPosition
-        }
+        onClicked: scrollByPage(1)
     }
 }

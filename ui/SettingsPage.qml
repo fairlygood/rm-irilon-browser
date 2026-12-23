@@ -17,6 +17,9 @@ Rectangle {
     property var certificates: []
     property var certificateAssociations: ({})
 
+    ListModel { id: certificateModel }
+    ListModel { id: associationModel }
+
     onCertificatesChanged: populateCertificateList()
 
     onCertificateAssociationsChanged: populateDomainAssociationList()
@@ -71,64 +74,37 @@ Rectangle {
         certificateAssociations = assocs
     }
 
-    // Populate certificate list UI
+    // Populate certificate list model (delegates are static QML in a Repeater)
     function populateCertificateList() {
-        // Clear existing items
-        for (var i = certificateList.children.length - 1; i >= 0; i--) {
-            certificateList.children[i].destroy()
+        certificateModel.clear()
+        if (!certificates || certificates.length === 0) {
+            return
         }
-
-        if (certificates && certificates.length > 0) {
-            var component = Qt.createComponent("qrc:/ui/CertificateItem.qml")
-            for (var i = 0; i < certificates.length; i++) {
-                var cert = certificates[i]
-                if (component.status === Component.Ready) {
-                    var item = component.createObject(certificateList, {
-                        "scaleFactor": scaleFactor,
-                        "subject": cert.subject || "Unknown",
-                        "issuer": cert.issuer || "Unknown",
-                        "notBefore": cert.notBefore || "Unknown",
-                        "notAfter": cert.notAfter || "Unknown",
-                        "fingerprint": cert.fingerprint || "Unknown"
-                    })
-                    if (item) {
-                        item.deleteClicked.connect(function(fp) {
-                            deleteCertificate(fp)
-                        })
-                    }
-                } else if (component.status === Component.Error) {
-                        
-                }
-            }
-        } else {
-            var qmlString = 'import QtQuick 2.15; Text { text: "No certificates found"; font.family: "Maple Mono"; font.pixelSize: Math.round(12 * ' + scaleFactor + '); color: "#666666" }'
-            Qt.createQmlObject(qmlString, certificateList, "noCertificates")
+        for (var i = 0; i < certificates.length; i++) {
+            var cert = certificates[i]
+            certificateModel.append({
+                "subject": cert.subject || "Unknown",
+                "issuer": cert.issuer || "Unknown",
+                "notBefore": cert.notBefore || "Unknown",
+                "notAfter": cert.notAfter || "Unknown",
+                "fingerprint": cert.fingerprint || "Unknown"
+            })
         }
     }
 
-    // Populate domain association list UI
+    // Populate domain association model
     function populateDomainAssociationList() {
-            
-            
-        // Clear existing items
-        for (var i = domainAssociationList.children.length - 1; i >= 0; i--) {
-            domainAssociationList.children[i].destroy()
+        associationModel.clear()
+        if (!certificateAssociations) {
+            return
         }
-
-        var hasAssociations = false
         for (var domain in certificateAssociations) {
             if (certificateAssociations.hasOwnProperty(domain)) {
-                hasAssociations = true
-                    
-                var certId = certificateAssociations[domain]
-                var qmlString = 'import QtQuick 2.15; import QtQuick.Controls 2.15; Rectangle { width: parent.width; height: 40 * ' + scaleFactor + '; color: "#f9f9f9"; border.color: "#000000"; border.width: 2; Row { anchors.fill: parent; anchors.margins: 10 * ' + scaleFactor + '; spacing: 10 * ' + scaleFactor + '; Text { width: parent.width * 0.6; elide: Text.ElideRight; text: "' + domain + '"; font.family: "Maple Mono"; font.pixelSize: Math.round(12 * ' + scaleFactor + ') } Text { width: parent.width * 0.3; elide: Text.ElideRight; text: "' + certId.substring(0, 16) + '..."; font.family: "Maple Mono"; font.pixelSize: Math.round(12 * ' + scaleFactor + '); color: "#666666" } Button { width: 60 * ' + scaleFactor + '; height: 30 * ' + scaleFactor + '; text: "Delete"; font.pixelSize: Math.round(10 * ' + scaleFactor + '); onClicked: deleteAssociation("' + domain + '") } } }'
-                Qt.createQmlObject(qmlString, domainAssociationList, "assoc_" + domain)
+                associationModel.append({
+                    "domain": domain,
+                    "certId": String(certificateAssociations[domain] || "")
+                })
             }
-        }
-
-        if (!hasAssociations) {
-            var qmlString = 'import QtQuick 2.15; Text { text: "No domain associations found"; font.family: "Maple Mono"; font.pixelSize: Math.round(12 * ' + scaleFactor + '); color: "#666666" }'
-            Qt.createQmlObject(qmlString, domainAssociationList, "noAssociations")
         }
     }
 
@@ -712,10 +688,24 @@ Rectangle {
                             spacing: 5 * scaleFactor
 
                             Text {
+                                visible: certificateModel.count === 0
                                 text: "No certificates found"
                                 font.family: "Maple Mono"
                                 font.pixelSize: Math.round(12 * scaleFactor)
                                 color: "#666666"
+                            }
+
+                            Repeater {
+                                model: certificateModel
+                                delegate: CertificateItem {
+                                    scaleFactor: settingsPage.scaleFactor
+                                    subject: model.subject
+                                    issuer: model.issuer
+                                    notBefore: model.notBefore
+                                    notAfter: model.notAfter
+                                    fingerprint: model.fingerprint
+                                    onDeleteClicked: (fp) => settingsPage.deleteCertificate(fp)
+                                }
                             }
                         }
 
@@ -740,10 +730,49 @@ Rectangle {
                             spacing: 5 * scaleFactor
 
                             Text {
+                                visible: associationModel.count === 0
                                 text: "No domain associations found"
                                 font.family: "Maple Mono"
                                 font.pixelSize: Math.round(12 * scaleFactor)
                                 color: "#666666"
+                            }
+
+                            Repeater {
+                                model: associationModel
+                                delegate: Rectangle {
+                                    width: parent ? parent.width : 0
+                                    height: 40 * settingsPage.scaleFactor
+                                    color: "#f9f9f9"
+                                    border.color: "#000000"
+                                    border.width: 2
+                                    Row {
+                                        anchors.fill: parent
+                                        anchors.margins: 10 * settingsPage.scaleFactor
+                                        spacing: 10 * settingsPage.scaleFactor
+                                        Text {
+                                            width: parent.width * 0.6
+                                            elide: Text.ElideRight
+                                            text: model.domain
+                                            font.family: "Maple Mono"
+                                            font.pixelSize: Math.round(12 * settingsPage.scaleFactor)
+                                        }
+                                        Text {
+                                            width: parent.width * 0.3
+                                            elide: Text.ElideRight
+                                            text: model.certId ? (model.certId.substring(0, 16) + "...") : ""
+                                            font.family: "Maple Mono"
+                                            font.pixelSize: Math.round(12 * settingsPage.scaleFactor)
+                                            color: "#666666"
+                                        }
+                                        Button {
+                                            width: 60 * settingsPage.scaleFactor
+                                            height: 30 * settingsPage.scaleFactor
+                                            text: "Delete"
+                                            font.pixelSize: Math.round(10 * settingsPage.scaleFactor)
+                                            onClicked: settingsPage.deleteAssociation(model.domain)
+                                        }
+                                    }
+                                }
                             }
                         }
 

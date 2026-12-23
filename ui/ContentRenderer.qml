@@ -26,6 +26,37 @@ Item {
         id: contentModel
     }
 
+    // One shared Component per element type, created lazily on first use.
+    // Creating a Component per line (the old way) made long pages slow to open.
+    property var componentCache: ({})
+    property var componentPaths: ({
+        "text": "qrc:/ui/GeminiTextElement.qml",
+        "heading": "qrc:/ui/GeminiHeadingElement.qml",
+        "link": "qrc:/ui/GeminiLinkElement.qml",
+        "preformatted": "qrc:/ui/GeminiPreformattedElement.qml",
+        "blockquote": "qrc:/ui/GeminiBlockquoteElement.qml",
+        "list": "qrc:/ui/GeminiListElement.qml",
+        "image": "qrc:/ui/GeminiImageElement.qml",
+        "inlineImage": "qrc:/ui/GeminiInlineImage.qml"
+    })
+
+    function componentFor(type) {
+        if (componentCache[type] !== undefined) {
+            return componentCache[type]
+        }
+        var path = componentPaths[type]
+        var component = path ? Qt.createComponent(path) : null
+        componentCache[type] = component
+        return component
+    }
+
+    // Blank source lines become a simple spacer item (no component creation).
+    Component {
+        id: spacerComponent
+        Item {
+        }
+    }
+
     // Column to hold all content elements
     Column {
         id: contentColumn
@@ -63,40 +94,13 @@ Item {
                     // Column gaps that will flank it).
                     if (modelType === 'text' && modelText === '') {
                         var blankLinePx = Math.max(1, Math.round((paraSpacingEm - 2 * lineSpacingEm) * textSize * scaleFactor))
-                        element = Qt.createQmlObject(
-                            'import QtQuick 2.15; Item { implicitHeight: ' + blankLinePx + ' }',
-                            delegateItem, "blankLine")
+                        element = spacerComponent.createObject(delegateItem, {"implicitHeight": blankLinePx})
                         return
                     }
 
-                    var elementComponent
-                    switch (modelType) {
-                        case 'text':
-                            elementComponent = Qt.createComponent("qrc:/ui/GeminiTextElement.qml")
-                            break
-                        case 'heading':
-                            elementComponent = Qt.createComponent("qrc:/ui/GeminiHeadingElement.qml")
-                            break
-                        case 'link':
-                            elementComponent = Qt.createComponent("qrc:/ui/GeminiLinkElement.qml")
-                            break
-                        case 'preformatted':
-                            elementComponent = Qt.createComponent("qrc:/ui/GeminiPreformattedElement.qml")
-                            break
-                        case 'blockquote':
-                            elementComponent = Qt.createComponent("qrc:/ui/GeminiBlockquoteElement.qml")
-                            break
-                        case 'list':
-                            elementComponent = Qt.createComponent("qrc:/ui/GeminiListElement.qml")
-                            break
-                        case 'image':
-                            elementComponent = Qt.createComponent("qrc:/ui/GeminiImageElement.qml")
-                            break
-                        case 'inlineImage':
-                            elementComponent = Qt.createComponent("qrc:/ui/GeminiInlineImage.qml")
-                            break
-                        default:
-                            return
+                    var elementComponent = contentRenderer.componentFor(modelType)
+                    if (!elementComponent) {
+                        return
                     }
 
                     if (!elementComponent || elementComponent.status !== 1) {
