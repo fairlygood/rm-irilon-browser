@@ -1155,7 +1155,9 @@ func (b *GeminiBackend) HandleMessage(replier *BackendReplier, message Message) 
 		gen := b.requestSeq.Add(1)
 		go b.handlePageRequest(replier, message.Content, gen, true)
 	case INLINE_IMAGE_REQUEST:
-		gen := b.requestSeq.Add(1)
+		// Inline images are requested beside the current page; do not bump the
+		// generation (that would cancel an in-flight page navigation).
+		gen := b.requestSeq.Load()
 		go b.fetchGeminiPageWithRedirectCount(replier, message.Content, 0, gen)
 	case BOOKMARK_ADD:
 		b.handleAddBookmark(replier, message.Content)

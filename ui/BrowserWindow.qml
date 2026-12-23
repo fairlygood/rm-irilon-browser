@@ -252,9 +252,15 @@ Rectangle {
                 // Resolve relative URLs before navigating
                 var resolvedUrl = browserWindow.resolveUrl(url, browserWindow.currentUrl);
                 if (!browserWindow.shouldNavigate(resolvedUrl)) return
-                // Store the clicked element for inline image insertion
-                browserWindow.lastClickedElement = element;
-                // main.qml owns the URL; onUrlChanged records history and fetches
+                if (browserWindow.isImageUrl(resolvedUrl)) {
+                    // Image link: fetch inline beside the link, not a page
+                    // navigation (history and the URL bar stay put).
+                    browserWindow.lastClickedElement = element;
+                    endpoint.sendMessage(150, resolvedUrl) // INLINE_IMAGE_REQUEST
+                    return;
+                }
+                browserWindow.lastClickedElement = null;
+                // main.qml owns navigation state; onUrlChanged records history and fetches
                 browserWindow.urlChanged(resolvedUrl);
             }
             onCertificateGenerationRequested: (commonName) => {

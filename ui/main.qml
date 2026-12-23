@@ -26,9 +26,15 @@ Rectangle {
     // URL of the page currently displayed (updated only when a page actually
     // loads); used to restore the URL bar after a failed navigation.
     property string lastShownUrl: ""
-    // Set when a brand-new URL is optimistically appended to history, so a
-    // failed fetch for it can be rolled back again.
-    property string pendingNewEntry: ""
+    // In-flight navigation descriptor: {kind, slot, fromIndex}. Kinds:
+    //   "new"      a new entry was pushed at slot
+    //   "traverse" back/forward to slot (fromIndex is where we came from)
+    //   "refresh"  re-fetch of history slot (no index change)
+    //   "restore"  session restore fetch of slot
+    // The response is matched against this instead of guessing from URLs.
+    property var pendingNav: null
+    // URL waiting for the user to pick a certificate (CERTIFICATE_SELECT).
+    property string pendingCertUrl: ""
     // True once the backend has answered SESSION_GET (success or empty).
     property bool sessionChecked: false
     // True once the backend has answered SETTINGS_GET at least once.
@@ -139,9 +145,117 @@ Rectangle {
     // the initial blank page.
     function maybeLoadHomepage() {
         if (!sessionChecked || currentUrl !== "" || !homepageUrl) return
-        currentUrl = homepageUrl
-        pendingNewEntry = ""
-        endpoint.sendMessage(1, homepageUrl) // GEMINI_REQUEST
+        navigate(homepageUrl, "new")
+    }
+
+    // The single entry point for every navigation. kind is one of:
+    // "new" (link/typed/home/bookmark/search result), "back", "forward",
+    // "refresh". History is mutated here and the resulting entry is tied to
+    // pendingNav, so the backend response settles exactly that entry.
+    function navigate(url, kind) {
+        if (kind === "back") {
+            if (historyIndex <= 0) return
+            var backIndex = historyIndex - 1
+            pendingNav = {"kind": "traverse", "slot": backIndex, "fromIndex": historyIndex}
+            historyIndex = backIndex
+            currentUrl = history[backIndex]
+            endpoint.sendMessage(2, currentUrl) // GEMINI_REQUEST_CACHED
+            return
+        }
+        if (kind === "forward") {
+            if (historyIndex >= history.length - 1) return
+            var fwdIndex = historyIndex + 1
+            pendingNav = {"kind": "traverse", "slot": fwdIndex, "fromIndex": historyIndex}
+            historyIndex = fwdIndex
+            currentUrl = history[fwdIndex]
+            endpoint.sendMessage(2, currentUrl) // GEMINI_REQUEST_CACHED
+            return
+        }
+        if (!url) return
+        if (kind === "refresh") {
+            pendingNav = {"kind": "refresh", "slot": historyIndex}
+            currentUrl = url
+            endpoint.sendMessage(1, url) // GEMINI_REQUEST
+            return
+        }
+        // "new" navigation. Re-opening the page already at the current slot is
+        // a refresh, not a duplicate entry.
+        if (historyIndex >= 0 && historyIndex < history.length && history[historyIndex] === url) {
+            pendingNav = {"kind": "refresh", "slot": historyIndex}
+            currentUrl = url
+            endpoint.sendMessage(1, url) // GEMINI_REQUEST
+            return
+        }
+        if (historyIndex < history.length - 1 && historyIndex >= 0) {
+            history = history.slice(0, historyIndex + 1)
+        }
+        history.push(url)
+        historyIndex = history.length - 1
+        pendingNav = {"kind": "new", "slot": historyIndex}
+        currentUrl = url
+        endpoint.sendMessage(1, url) // GEMINI_REQUEST
+    }
+
+    // Settle a failed or interrupted navigation: restore the URL bar and
+    // history position to the last successfully displayed page.
+    function rollbackNavigation() {
+        var nav = pendingNav
+        pendingNav = null
+        if (!nav) {
+            currentUrl = lastShownUrl
+            saveSession()
+            return
+        }
+        if (nav.kind === "new") {
+            // The entry pushed by this navigation is the last one: drop it.
+            if (historyIndex === history.length - 1 && historyIndex === nav.slot) {
+                history.pop()
+            }
+            historyIndex = history.length > 0 ? history.length - 1 : -1
+        } else if (nav.kind === "traverse") {
+            historyIndex = nav.fromIndex
+        }
+        currentUrl = lastShownUrl
+        saveSession()
+    }
+
+    function failNavigation(message) {
+        errorDialog.errorMessage = message || "Unknown error"
+        errorDialog.visible = true
+        rollbackNavigation()
+    }
+
+    // Settle a successful navigation: redirects can change the requested URL,
+    // so the tied entry is updated to the final URL before displaying.
+    function finishNavigation(finalUrl) {
+        var nav = pendingNav
+        pendingNav = null
+        var maxEntries = 200
+        if (nav && (nav.kind === "new" || nav.kind === "traverse" ||
+                    nav.kind === "refresh" || nav.kind === "restore")) {
+            if (nav.slot >= 0 && nav.slot < history.length) {
+                history[nav.slot] = finalUrl
+                historyIndex = nav.slot
+            }
+        } else if (finalUrl && (historyIndex < 0 || historyIndex >= history.length ||
+                                history[historyIndex] !== finalUrl)) {
+            // Response with no tracked request (e.g. a search input result):
+            // record it as a new entry.
+            if (historyIndex < history.length - 1 && historyIndex >= 0) {
+                history = history.slice(0, historyIndex + 1)
+            }
+            history.push(finalUrl)
+            historyIndex = history.length - 1
+        }
+        if (history.length > maxEntries) {
+            var drop = history.length - maxEntries
+            history = history.slice(drop)
+            historyIndex = Math.max(-1, historyIndex - drop)
+        }
+        currentUrl = finalUrl
+        lastShownUrl = finalUrl
+        browserWindow.lastClickedElement = null
+        saveSession()
     }
 
     AppLoad {
@@ -164,9 +278,7 @@ Rectangle {
                         } else {
                             // No link was clicked, so the image itself is the page
                             // (typed URL, bookmark or redirect). Show it standalone.
-                            pendingNewEntry = ""
-                            lastShownUrl = response.url
-                            currentUrl = response.url
+                            finishNavigation(response.url)
                             var imageContent = "image/" + (response.mimeType || "unknown") + "\n" + response.imagePath;
                             browserWindow.updateContent(imageContent)
                         }
@@ -174,66 +286,11 @@ Rectangle {
                 } else if (type === 101) {  // GEMINI_RESPONSE
                     var response = JSON.parse(contents)
                     if (response.success) {
-                        currentUrl = response.url
-
-                        // Resolve the optimistic history entry made when the
-                        // navigation started. On a redirect response.url differs
-                        // from the requested URL, so replace the entry rather
-                        // than adding a second one.
-                        if (pendingNewEntry !== "") {
-                            if (history.length > 0 && history[history.length - 1] === pendingNewEntry) {
-                                history[history.length - 1] = response.url
-                                historyIndex = history.length - 1
-                            }
-                            pendingNewEntry = ""
-                        } else if (historyIndex < 0 || historyIndex >= history.length ||
-                                   history[historyIndex] !== response.url) {
-                            // A navigation that did not go through onUrlChanged
-                            // (e.g. the homepage loaded at startup).
-                            if (history.length === 0 || history[history.length - 1] !== response.url) {
-                                if (historyIndex < history.length - 1 && historyIndex >= 0) {
-                                    history = history.slice(0, historyIndex + 1)
-                                }
-                                history.push(response.url)
-                                historyIndex = history.length - 1
-                            }
-                        }
-
-                        // Update content in ContentArea through BrowserWindow
-                        // (note: image responses arrive separately as type 151)
+                        finishNavigation(response.url)
+                        // Image responses arrive separately as type 151
                         browserWindow.updateContent(response.content || "No content available", response.plainText === true)
-                        lastShownUrl = response.url
-                        // No click context carries over into a freshly loaded page
-                        browserWindow.lastClickedElement = null
-                        saveSession()
                     } else {
-                        // Show error dialog with the error message
-                        errorDialog.errorMessage = response.error || "Unknown error"
-                        errorDialog.visible = true
-
-                        // A failed page navigation must not leave the URL bar on a
-                        // page that isn't shown. Restore the last successfully
-                        // displayed page and repair the history state.
-                        if (response.url && response.url === currentUrl) {
-                            // Drop the optimistic entry appended for this attempt
-                            if (pendingNewEntry === response.url) {
-                                pendingNewEntry = ""
-                                if (history.length > 0 &&
-                                    history[history.length - 1] === response.url) {
-                                    history.pop()
-                                }
-                            }
-                            currentUrl = lastShownUrl
-                            if (history.length === 0) {
-                                historyIndex = -1
-                            } else {
-                                var shownIndex = history.indexOf(lastShownUrl)
-                                if (shownIndex >= 0) {
-                                    historyIndex = shownIndex
-                                }
-                            }
-                            saveSession()
-                        }
+                        failNavigation(response.error)
                     }
                 } else if (type === 301) {  // BOOKMARK_RESPONSE
                     var response = JSON.parse(contents)
@@ -270,6 +327,10 @@ Rectangle {
                     }
                 } else if (type === 401) {  // INPUT_REQUEST
                     var request = JSON.parse(contents)
+                    // The navigation stops at the input prompt; restore the
+                    // previous page until the user answers (the re-issued
+                    // request will arrive as a fresh response).
+                    rollbackNavigation()
                     inputDialog.inputUrl = request.url || ""
                     inputDialog.inputPrompt = request.prompt || "Enter input:"
                     inputDialog.isSensitive = request.sensitive || false
@@ -286,6 +347,8 @@ Rectangle {
                     }
                 } else if (type === 606) {  // CERTIFICATE_SELECT
                     var request = JSON.parse(contents)
+                    pendingCertUrl = request.url || ""
+                    rollbackNavigation()
                     certificateSelectDialog.certSelectUrl = request.url || ""
                     certificateSelectDialog.certificates = request.certificates || []
                     certificateSelectDialog.visible = true
@@ -307,12 +370,17 @@ Rectangle {
                         }
                         browserWindow.updateCertificateAssociations(assocs)
                     }
-                    // Automatically reload the current page to use the newly associated certificate
-                    if (currentUrl && currentUrl !== "") {
-                        endpoint.sendMessage(1, currentUrl) // GEMINI_REQUEST
+                    // Reload the page that needed the certificate (or the
+                    // current page after a disassociation) as a fresh
+                    // navigation so history settles normally.
+                    var reloadUrl = pendingCertUrl || currentUrl
+                    pendingCertUrl = ""
+                    if (reloadUrl) {
+                        navigate(reloadUrl, "new")
                     }
                 } else if (type === 612) {  // CERTIFICATE_CHANGED
                     var response = JSON.parse(contents)
+                    rollbackNavigation()
                     certificateChangedDialog.changedUrl = (response && response.url) || ""
                     certificateChangedDialog.host = (response && response.host) || ""
                     certificateChangedDialog.oldFingerprint = (response && response.oldFingerprint) || ""
@@ -330,7 +398,7 @@ Rectangle {
                         historyIndex = restoredIndex
                         lastShownUrl = session.lastShownUrl
                         currentUrl = session.lastShownUrl
-                        pendingNewEntry = ""
+                        pendingNav = {"kind": "restore", "slot": historyIndex}
                         // Cached-first: show the restored page instantly (and offline)
                         endpoint.sendMessage(2, session.lastShownUrl) // GEMINI_REQUEST_CACHED
                     } else {
@@ -341,7 +409,9 @@ Rectangle {
                     browserWindow.updateKnownHosts((known && known.hosts) || {})
                 } else if (type === 610) {  // CERTIFICATE_EXPIRED
                     var response = JSON.parse(contents)
-                    certificateExpiredDialog.expiredUrl = (response && response.url) || currentUrl || ""
+                    var expiredPage = (response && response.url) || lastShownUrl || ""
+                    rollbackNavigation()
+                    certificateExpiredDialog.expiredUrl = expiredPage
                     certificateExpiredDialog.visible = true
                 }
             } catch (e) {
@@ -383,68 +453,15 @@ Rectangle {
         }
 
         onUrlChanged: (url) => {
-            // Single owner of navigation state: mainWindow displays the target
-            // immediately (optimistically) and records one history entry; the
-            // GEMINI_RESPONSE handler then finalises it (e.g. redirect target).
-            mainWindow.currentUrl = url
-            // Skip history for image URLs - they're not pages
-            var isImage = browserWindow.isImageUrl(url);
-            if (isImage) {
-                mainWindow.pendingNewEntry = "";
-            } else {
-                var isNavigation = false;
-                var navigationIndex = -1;
-                for (var i = 0; i < mainWindow.history.length; i++) {
-                    if (mainWindow.history[i] === url) {
-                        isNavigation = true;
-                        navigationIndex = i;
-                        break;
-                    }
-                }
-
-                if (isNavigation) {
-                    // Update historyIndex to point to the navigated URL
-                    mainWindow.historyIndex = navigationIndex;
-                    mainWindow.pendingNewEntry = "";
-                } else if (mainWindow.history.length === 0 || mainWindow.history[mainWindow.history.length - 1] !== url) {
-                    // Remove forward history if we're navigating to a new URL
-                    if (mainWindow.historyIndex < mainWindow.history.length - 1 && mainWindow.historyIndex >= 0) {
-                        mainWindow.history = mainWindow.history.slice(0, mainWindow.historyIndex + 1)
-                    }
-                    mainWindow.history.push(url)
-                    mainWindow.historyIndex = mainWindow.history.length - 1
-                    // Remember the optimistic entry so a failed fetch can roll it back
-                    mainWindow.pendingNewEntry = url
-                } else {
-                    mainWindow.pendingNewEntry = "";
-                }
-            }
-            // Send message to backend to fetch the page
-            endpoint.sendMessage(1, url) // GEMINI_REQUEST
+            mainWindow.navigate(url, "new")
         }
 
         onNavigateBack: {
-            // Handle back navigation
-            if (mainWindow.historyIndex > 0) {
-                mainWindow.historyIndex--;
-                mainWindow.pendingNewEntry = "";
-                var previousUrl = mainWindow.history[mainWindow.historyIndex];
-                mainWindow.currentUrl = previousUrl;
-                // Cached-first: back/forward should not re-fetch when cached
-                endpoint.sendMessage(2, previousUrl) // GEMINI_REQUEST_CACHED
-            }
+            mainWindow.navigate("", "back")
         }
 
         onNavigateForward: {
-            // Handle forward navigation
-            if (mainWindow.historyIndex < mainWindow.history.length - 1) {
-                mainWindow.historyIndex++;
-                mainWindow.pendingNewEntry = "";
-                var nextUrl = mainWindow.history[mainWindow.historyIndex];
-                mainWindow.currentUrl = nextUrl;
-                // Cached-first: back/forward should not re-fetch when cached
-                endpoint.sendMessage(2, nextUrl) // GEMINI_REQUEST_CACHED
-            }
+            mainWindow.navigate("", "forward")
         }
 
         onNavigateHome: {
@@ -452,10 +469,7 @@ Rectangle {
             if (homepageUrl) {
                 // An http(s) homepage still needs a configured proxy
                 if (!browserWindow.shouldNavigate(homepageUrl)) return
-                mainWindow.pendingNewEntry = "";
-                mainWindow.currentUrl = homepageUrl;
-                // Send message to backend to fetch the homepage
-                endpoint.sendMessage(1, homepageUrl) // GEMINI_REQUEST
+                mainWindow.navigate(homepageUrl, "new")
             } else {
                 // Show homepage not set dialog
                 homepageNotSetDialog.visible = true
@@ -521,10 +535,8 @@ Rectangle {
         }
 
         onRefreshPage: {
-            // Handle refresh page
             if (currentUrl) {
-                // Send message to backend to fetch the current page again
-                endpoint.sendMessage(1, currentUrl) // GEMINI_REQUEST
+                mainWindow.navigate(currentUrl, "refresh")
             }
         }
 
@@ -575,6 +587,7 @@ Rectangle {
 
         onCertificateCancelled: (url) => {
             certificateSelectDialog.visible = false
+            pendingCertUrl = ""
         }
     }
 
@@ -616,7 +629,9 @@ Rectangle {
             // Tell the backend to bypass certificate validation for this host
             endpoint.sendMessage(611, url) // CERTIFICATE_BYPASS
             // Re-request the page so it loads with the bypassed certificate
-            endpoint.sendMessage(1, url)   // GEMINI_REQUEST
+            if (url) {
+                mainWindow.navigate(url, "new")
+            }
         }
     }
 
@@ -635,9 +650,11 @@ Rectangle {
 
         onTrustNew: (url, fingerprint) => {
             certificateChangedDialog.visible = false
-            // Record the new fingerprint for the host, then reload the page
+            // Record the new fingerprint for the host, then load the page
             endpoint.sendMessage(613, JSON.stringify({"url": url, "fingerprint": fingerprint})) // CERTIFICATE_TRUST_NEW
-            endpoint.sendMessage(1, url) // GEMINI_REQUEST
+            if (url) {
+                mainWindow.navigate(url, "new")
+            }
         }
     }
 
