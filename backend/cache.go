@@ -16,6 +16,11 @@ import (
 // pages are simply re-fetched; they are rare and not worth the disk space.
 const maxCachedPageSize = 512 * 1024
 
+// pageCacheVersion tags cached page bodies. Bump it whenever the stored
+// representation changes (e.g. the gopher menu -> gemtext translation) so
+// old entries are ignored and re-fetched rather than shown with old rendering.
+const pageCacheVersion = 2
+
 // pruneCacheDir deletes files older than maxAge and caps the directory at
 // maxFiles entries (oldest removed first). Used for both the image and page
 // caches at startup.
@@ -60,6 +65,7 @@ type PageCache struct {
 }
 
 type cachedPage struct {
+	Version   int    `json:"version"`
 	URL       string `json:"url"`
 	Content   string `json:"content"`
 	PlainText bool   `json:"plainText,omitempty"`
@@ -88,7 +94,7 @@ func (pc *PageCache) Get(rawURL string) (string, bool, bool) {
 		return "", false, false
 	}
 	var page cachedPage
-	if err := json.Unmarshal(data, &page); err != nil || page.URL != rawURL {
+	if err := json.Unmarshal(data, &page); err != nil || page.URL != rawURL || page.Version != pageCacheVersion {
 		return "", false, false
 	}
 	return page.Content, page.PlainText, true
@@ -100,6 +106,7 @@ func (pc *PageCache) Put(rawURL, content string, plainText bool) {
 		return
 	}
 	page := cachedPage{
+		Version:   pageCacheVersion,
 		URL:       rawURL,
 		Content:   content,
 		PlainText: plainText,
