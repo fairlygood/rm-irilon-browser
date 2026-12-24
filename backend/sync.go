@@ -1,0 +1,1119 @@
+package main
+
+import (
+	"archive/zip"
+	"bufio"
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/ed25519"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	syncIdentityFileName  = "sync-identity.pem"
+	syncKeyLabel          = "lagrange-sync-v1"
+	syncDataMagic         = "LgSy\x01" // full archive
+	syncSupportedFormat   = 2
+	maxSyncResponseSize   = 4 << 20
+	maxSyncHeaderSize     = 1024
+	maxSyncArchiveEntries = 64
+	syncRequestTimeout    = 60 * time.Second
+	syncDialTimeout       = 20 * time.Second
+)
+
+// SyncState is persisted in <config>/irilon/sync/state.json.
+type SyncState struct {
+	Server              string   `json:"server,omitempty"`
+	IdentityFingerprint string   `json:"identityFingerprint,omitempty"`
+	Generation          uint64   `json:"generation,omitempty"`
+	LastSync            string   `json:"lastSync,omitempty"`
+	LastError           string   `json:"lastError,omitempty"`
+	ArchiveSHA256       string   `json:"archiveSha256,omitempty"`
+	Files               []string `json:"files,omitempty"`
+	BookmarkCount       int      `json:"bookmarkCount,omitempty"`
+	IdentityCount       int      `json:"identityCount,omitempty"`
+}
+
+// SyncStatus is what the settings page shows.
+type SyncStatus struct {
+	Enabled             bool      `json:"enabled"`
+	Server              string    `json:"server"`
+	ServerValid         bool      `json:"serverValid"`
+	ServerError         string    `json:"serverError,omitempty"`
+	IdentityPath        string    `json:"identityPath"`
+	IdentityExists      bool      `json:"identityExists"`
+	IdentityValid       bool      `json:"identityValid"`
+	IdentityFingerprint string    `json:"identityFingerprint,omitempty"`
+	IdentityError       string    `json:"identityError,omitempty"`
+	Syncing             bool      `json:"syncing"`
+	State               SyncState `json:"state"`
+}
+
+// SyncManager implements the Lagrange sync client (read-only pull of the full
+// archive: GET /data?<generation>).
+type SyncManager struct {
+	configDir       string
+	settingsManager *SettingsManager
+	bookmarkStore   *BookmarkStore
+	certManager     *CertificateManager
+	knownHosts      *KnownHosts
+	mu              sync.Mutex
+	syncing         atomic.Bool
+}
+
+func NewSyncManager(configDir string, sm *SettingsManager, bs *BookmarkStore, cm *CertificateManager, kh *KnownHosts) *SyncManager {
+	return &SyncManager{
+		configDir:       configDir,
+		settingsManager: sm,
+		bookmarkStore:   bs,
+		certManager:     cm,
+		knownHosts:      kh,
+	}
+}
+
+func (sm *SyncManager) identityPath() string {
+	return filepath.Join(sm.configDir, syncIdentityFileName)
+}
+
+func (sm *SyncManager) syncDir() string {
+	return filepath.Join(sm.configDir, "sync")
+}
+
+func (sm *SyncManager) statePath() string {
+	return filepath.Join(sm.syncDir(), "state.json")
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// ---- identity ----------------------------------------------------------------
+
+type syncIdentity struct {
+	tlsCert     tls.Certificate
+	fingerprint string // SHA-256 of the certificate DER, same as Lagrange/irilon
+	seed        []byte // raw 32-byte Ed25519 private key
+}
+
+// loadSyncIdentity reads the combined PEM file users get from Lagrange's
+// "Export sync identity": a CERTIFICATE block and a PRIVATE KEY block.
+func loadSyncIdentity(path string) (*syncIdentity, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("identity file not found: %s", path)
+		}
+		return nil, fmt.Errorf("failed to read identity file: %v", err)
+	}
+	var certPEM, keyPEM []byte
+	rest := raw
+	for {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		switch block.Type {
+		case "CERTIFICATE":
+			if certPEM == nil {
+				certPEM = pem.EncodeToMemory(block)
+			}
+		case "PRIVATE KEY", "EC PRIVATE KEY", "RSA PRIVATE KEY":
+			if keyPEM == nil {
+				keyPEM = pem.EncodeToMemory(block)
+			}
+		}
+	}
+	if certPEM == nil || keyPEM == nil {
+		return nil, fmt.Errorf("identity file needs both a CERTIFICATE and a PRIVATE KEY block")
+	}
+	certBlock, _ := pem.Decode(certPEM)
+	keyBlock, _ := pem.Decode(keyPEM)
+	cert, err := x509.ParseCertificate(certBlock.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("invalid identity certificate: %v", err)
+	}
+	pub, ok := cert.PublicKey.(ed25519.PublicKey)
+	if !ok {
+		return nil, fmt.Errorf("sync identity must use an Ed25519 key")
+	}
+	key, err := x509.ParsePKCS8PrivateKey(keyBlock.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("invalid identity private key: %v", err)
+	}
+	priv, ok := key.(ed25519.PrivateKey)
+	if !ok {
+		return nil, fmt.Errorf("sync identity must use an Ed25519 key")
+	}
+	if !bytes.Equal(priv.Public().(ed25519.PublicKey), pub) {
+		return nil, fmt.Errorf("identity certificate and private key do not match")
+	}
+	tlsCert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return nil, fmt.Errorf("invalid identity certificate/key: %v", err)
+	}
+	tlsCert.Leaf = cert
+	return &syncIdentity{
+		tlsCert:     tlsCert,
+		fingerprint: sha256Hex(cert.Raw),
+		seed:        priv.Seed(),
+	}, nil
+}
+
+// ---- server URL --------------------------------------------------------------
+
+// parseSyncServer validates a gemini:// server URL and returns host, port
+// (default Gemini port 1965) and the base path (without trailing slash).
+func parseSyncServer(raw string) (host, port, basePath string, err error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", "", "", fmt.Errorf("server URL is empty")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", "", "", fmt.Errorf("invalid server URL: %v", err)
+	}
+	if u.Scheme != "gemini" {
+		return "", "", "", fmt.Errorf("server URL must start with gemini://")
+	}
+	host = u.Hostname()
+	if host == "" {
+		return "", "", "", fmt.Errorf("server URL has no host")
+	}
+	port = u.Port()
+	if port == "" {
+		port = "1965"
+	}
+	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+		return "", "", "", fmt.Errorf("invalid server port")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", "", "", fmt.Errorf("server URL must not have a query or fragment")
+	}
+	basePath = strings.TrimSuffix(u.Path, "/")
+	return host, port, basePath, nil
+}
+
+// ---- wire protocol -----------------------------------------------------------
+
+func readLineLimited(r *bufio.Reader, max int) (string, error) {
+	var b bytes.Buffer
+	for {
+		chunk, isPrefix, err := r.ReadLine()
+		if err != nil {
+			return "", err
+		}
+		if b.Len()+len(chunk) > max {
+			return "", fmt.Errorf("line too long")
+		}
+		b.Write(chunk)
+		if !isPrefix {
+			return b.String(), nil
+		}
+	}
+}
+
+// syncFetchData performs GET gemini://host[:port]<base>/data?<generation>.
+// It returns unchanged=true for status 40. The server certificate is pinned
+// on first use in KnownHosts (TOFU) and must be Ed25519 and in date.
+func syncFetchData(serverURL string, id *syncIdentity, kh *KnownHosts, gen uint64) (unchanged bool, newGen uint64, wire []byte, err error) {
+	host, port, basePath, err := parseSyncServer(serverURL)
+	if err != nil {
+		return false, 0, nil, err
+	}
+	cfg := &tls.Config{
+		MinVersion:         tls.VersionTLS13,
+		ServerName:         host,
+		InsecureSkipVerify: true, // verified manually below (TOFU pin + Ed25519 + dates)
+		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			return &id.tlsCert, nil
+		},
+	}
+	dialer := &net.Dialer{Timeout: syncDialTimeout}
+	conn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(host, port), cfg)
+	if err != nil {
+		return false, 0, nil, fmt.Errorf("failed to connect to sync server: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(syncRequestTimeout))
+
+	state := conn.ConnectionState()
+	if len(state.PeerCertificates) == 0 {
+		return false, 0, nil, fmt.Errorf("sync server sent no certificate")
+	}
+	serverCert := state.PeerCertificates[0]
+	now := time.Now()
+	if now.Before(serverCert.NotBefore) || now.After(serverCert.NotAfter) {
+		return false, 0, nil, fmt.Errorf("sync server certificate is expired or not yet valid")
+	}
+	if _, ok := serverCert.PublicKey.(ed25519.PublicKey); !ok {
+		return false, 0, nil, fmt.Errorf("sync server certificate must use an Ed25519 key")
+	}
+	fp := sha256Hex(serverCert.Raw)
+	if kh != nil {
+		pinKey := "sync " + host + ":" + port
+		if err := kh.Check(pinKey, fp); err != nil {
+			return false, 0, nil, fmt.Errorf("sync server certificate: %v", err)
+		}
+	}
+
+	authority := net.JoinHostPort(host, port)
+	if port == "1965" {
+		authority = host
+		if strings.Contains(host, ":") {
+			authority = "[" + host + "]"
+		}
+	}
+	req := fmt.Sprintf("gemini://%s%s/data?%d\r\n", authority, basePath, gen)
+	if _, err := conn.Write([]byte(req)); err != nil {
+		return false, 0, nil, fmt.Errorf("failed to send sync request: %v", err)
+	}
+	r := bufio.NewReaderSize(conn, 4096)
+	header, err := readLineLimited(r, maxSyncHeaderSize)
+	if err != nil {
+		return false, 0, nil, fmt.Errorf("failed to read sync response: %v", err)
+	}
+	header = strings.TrimRight(header, "\r")
+	if len(header) < 2 {
+		return false, 0, nil, fmt.Errorf("malformed sync response")
+	}
+	status, err := strconv.Atoi(header[:2])
+	if err != nil {
+		return false, 0, nil, fmt.Errorf("malformed sync status")
+	}
+	meta := ""
+	if len(header) > 3 {
+		meta = strings.TrimSpace(header[3:])
+	}
+	switch status {
+	case 40:
+		if meta != "unchanged" {
+			return false, 0, nil, fmt.Errorf("sync server: %d %s", status, meta)
+		}
+		return true, 0, nil, nil
+	case 20:
+		if !strings.HasPrefix(meta, "application/lagrange-sync") {
+			return false, 0, nil, fmt.Errorf("unexpected sync response type: %s", meta)
+		}
+		body, err := io.ReadAll(io.LimitReader(r, maxSyncResponseSize+1))
+		if err != nil {
+			return false, 0, nil, fmt.Errorf("failed to read sync response body: %v", err)
+		}
+		if len(body) > maxSyncResponseSize {
+			return false, 0, nil, fmt.Errorf("sync response too large")
+		}
+		nl := bytes.IndexByte(body, '\n')
+		if nl <= 0 {
+			return false, 0, nil, fmt.Errorf("sync response has no generation line")
+		}
+		genText := string(body[:nl])
+		newGen, err := strconv.ParseUint(genText, 10, 64)
+		if err != nil {
+			return false, 0, nil, fmt.Errorf("sync response has an invalid generation")
+		}
+		return false, newGen, body[nl+1:], nil
+	default:
+		return false, 0, nil, fmt.Errorf("sync server: %d %s", status, meta)
+	}
+}
+
+// ---- crypto ------------------------------------------------------------------
+
+// deriveSyncKey mirrors Lagrange's key_SyncData(): HMAC-SHA256 with the raw
+// Ed25519 private key (32-byte seed) as the HMAC key and the label as data.
+func deriveSyncKey(seed []byte) []byte {
+	mac := hmac.New(sha256.New, seed)
+	mac.Write([]byte(syncKeyLabel))
+	return mac.Sum(nil)
+}
+
+// decryptSyncData opens a stored sync blob: magic (5) || nonce (12) ||
+// ciphertext+tag, with the magic as AAD.
+func decryptSyncData(wire, seed []byte) ([]byte, error) {
+	magic := []byte(syncDataMagic)
+	headerLen := len(magic) + 12 + 16
+	if len(wire) < headerLen {
+		return nil, fmt.Errorf("sync data is too short")
+	}
+	if !hmac.Equal(wire[:len(magic)], magic) {
+		return nil, fmt.Errorf("sync data has an unexpected magic")
+	}
+	nonce := wire[len(magic) : len(magic)+12]
+	ciphertext := wire[len(magic)+12:]
+	block, err := aes.NewCipher(deriveSyncKey(seed))
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	plain, err := gcm.Open(nil, nonce, ciphertext, magic)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decrypt sync data: %v", err)
+	}
+	return plain, nil
+}
+
+// ---- archive parsing ---------------------------------------------------------
+
+type iniSection struct {
+	Name   string
+	Fields map[string]string
+}
+
+// parseLagrangeINI parses the TOML subset Lagrange writes: top-level
+// key = value pairs followed by [section] tables of key = value pairs.
+func parseLagrangeINI(data []byte) (map[string]string, []iniSection, error) {
+	top := map[string]string{}
+	var sections []iniSection
+	cur := -1
+	lines := strings.Split(strings.TrimPrefix(string(data), "\ufeff"), "\n")
+	for _, rawLine := range lines {
+		line := strings.TrimSpace(strings.TrimSuffix(rawLine, "\r"))
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			name := strings.TrimSpace(line[1 : len(line)-1])
+			if name == "" {
+				return nil, nil, fmt.Errorf("empty section name")
+			}
+			sections = append(sections, iniSection{Name: name, Fields: map[string]string{}})
+			cur = len(sections) - 1
+			continue
+		}
+		eq := strings.IndexByte(line, '=')
+		if eq <= 0 {
+			return nil, nil, fmt.Errorf("malformed line: %q", line)
+		}
+		key := strings.ToLower(strings.TrimSpace(line[:eq]))
+		valText := stripINIComment(strings.TrimSpace(line[eq+1:]))
+		val, err := unquoteINIValue(valText)
+		if err != nil {
+			return nil, nil, fmt.Errorf("bad value for %s: %v", key, err)
+		}
+		if cur < 0 {
+			top[key] = val
+		} else {
+			sections[cur].Fields[key] = val
+		}
+	}
+	return top, sections, nil
+}
+
+// stripINIComment removes a trailing # comment that is outside a quoted
+// string (Lagrange writes dates after created values this way).
+func stripINIComment(v string) string {
+	inQuotes := false
+	escaped := false
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == '\\' && inQuotes {
+			escaped = true
+			continue
+		}
+		if c == '"' {
+			inQuotes = !inQuotes
+			continue
+		}
+		if c == '#' && !inQuotes && (i == 0 || v[i-1] == ' ' || v[i-1] == '\t') {
+			return strings.TrimSpace(v[:i])
+		}
+	}
+	return strings.TrimSpace(v)
+}
+
+// unquoteINIValue decodes a basic TOML string ("...") or returns a bare
+// value (numbers, hex) unchanged.
+func unquoteINIValue(v string) (string, error) {
+	if strings.HasPrefix(v, "\"") {
+		if len(v) < 2 || !strings.HasSuffix(v, "\"") {
+			return "", fmt.Errorf("unterminated string")
+		}
+		unq, err := strconv.Unquote(v)
+		if err != nil {
+			// Lagrange quotes end up as standard TOML strings; tolerate a
+			// minimal escape set if strconv rejects something exotic.
+			return manualUnquote(v[1 : len(v)-1]), nil
+		}
+		return unq, nil
+	}
+	return v, nil
+}
+
+func manualUnquote(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+			switch s[i] {
+			case 'n':
+				b.WriteByte('\n')
+			case 'r':
+				b.WriteByte('\r')
+			case 't':
+				b.WriteByte('\t')
+			case '"':
+				b.WriteByte('"')
+			case '\\':
+				b.WriteByte('\\')
+			default:
+				b.WriteByte(s[i])
+			}
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+type syncArchiveIdentity struct {
+	Fingerprint string
+	Notes       string
+	UseURLs     []string
+	CertPEM     string
+	KeyPEM      string
+}
+
+type syncArchive struct {
+	Format        int
+	Generation    uint64
+	MaxBookmarkID uint32
+	RecentFolder  uint32
+	Entries       map[string][]byte
+	Bookmarks     []BookmarkRecord
+	Identities    []syncArchiveIdentity
+}
+
+func safeArchiveEntryName(name string) bool {
+	if name == "" || len(name) > 64 {
+		return false
+	}
+	if strings.ContainsAny(name, "/\\") || strings.Contains(name, "..") {
+		return false
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// parseSyncArchive opens the decrypted ZIP, validates sync.ini format, and
+// parses the native bookmarks.ini and identities.ini files. Every safe entry
+// is kept in Entries so the app stores everything the server offers.
+func parseSyncArchive(zipData []byte) (*syncArchive, error) {
+	zr, err := zip.NewReader(bytes.NewReader(zipData), int64(len(zipData)))
+	if err != nil {
+		return nil, fmt.Errorf("sync archive is not a valid zip: %v", err)
+	}
+	if len(zr.File) > maxSyncArchiveEntries {
+		return nil, fmt.Errorf("sync archive has too many entries")
+	}
+	archive := &syncArchive{Entries: map[string][]byte{}}
+	for _, f := range zr.File {
+		name := f.Name
+		if !safeArchiveEntryName(name) {
+			return nil, fmt.Errorf("unsafe sync archive entry name: %q", name)
+		}
+		if f.UncompressedSize64 > maxSyncResponseSize {
+			return nil, fmt.Errorf("sync archive entry %s is too large", name)
+		}
+		if _, dup := archive.Entries[name]; dup {
+			return nil, fmt.Errorf("duplicate sync archive entry %s", name)
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return nil, fmt.Errorf("failed to open sync archive entry %s: %v", name, err)
+		}
+		data, err := io.ReadAll(io.LimitReader(rc, maxSyncResponseSize+1))
+		rc.Close()
+		if err != nil {
+			return nil, fmt.Errorf("failed to read sync archive entry %s: %v", name, err)
+		}
+		if len(data) > maxSyncResponseSize {
+			return nil, fmt.Errorf("sync archive entry %s is too large", name)
+		}
+		archive.Entries[name] = data
+	}
+	metaData, ok := archive.Entries["sync.ini"]
+	if !ok {
+		return nil, fmt.Errorf("sync archive is missing sync.ini")
+	}
+	metaTop, _, err := parseLagrangeINI(metaData)
+	if err != nil {
+		return nil, fmt.Errorf("invalid sync.ini: %v", err)
+	}
+	format, err := strconv.Atoi(metaTop["format"])
+	if err != nil {
+		return nil, fmt.Errorf("sync archive has no format version")
+	}
+	if format != syncSupportedFormat {
+		return nil, fmt.Errorf("unsupported sync archive format %d (this app supports %d)", format, syncSupportedFormat)
+	}
+	archive.Format = format
+	if g, ok := metaTop["generation"]; ok {
+		if v, err := strconv.ParseUint(g, 10, 64); err == nil {
+			archive.Generation = v
+		}
+	}
+	if m, ok := metaTop["maxbookmarkid"]; ok {
+		if v, err := strconv.ParseUint(m, 10, 64); err == nil && v <= 0xffffffff {
+			archive.MaxBookmarkID = uint32(v)
+		}
+	}
+
+	if bmData, ok := archive.Entries["bookmarks.ini"]; ok {
+		bookmarks, recent, maxID, err := parseBookmarksINI(bmData)
+		if err != nil {
+			return nil, fmt.Errorf("invalid bookmarks.ini: %v", err)
+		}
+		archive.Bookmarks = bookmarks
+		archive.RecentFolder = recent
+		if maxID > archive.MaxBookmarkID {
+			archive.MaxBookmarkID = maxID
+		}
+	}
+	if identData, ok := archive.Entries["identities.ini"]; ok {
+		idents, err := parseIdentitiesINI(identData)
+		if err != nil {
+			return nil, fmt.Errorf("invalid identities.ini: %v", err)
+		}
+		archive.Identities = idents
+	}
+	return archive, nil
+}
+
+func parseBookmarksINI(data []byte) ([]BookmarkRecord, uint32, uint32, error) {
+	top, sections, err := parseLagrangeINI(data)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	var recent, maxID uint32
+	if v, ok := top["recentfolder"]; ok {
+		if n, err := strconv.ParseUint(v, 10, 64); err == nil && n <= 0xffffffff {
+			recent = uint32(n)
+		}
+	}
+	records := make([]BookmarkRecord, 0, len(sections))
+	for _, sec := range sections {
+		id, err := strconv.ParseUint(sec.Name, 10, 32)
+		if err != nil || id == 0 {
+			return nil, 0, 0, fmt.Errorf("invalid bookmark ID %q", sec.Name)
+		}
+		if uint32(id) > maxID {
+			maxID = uint32(id)
+		}
+		rec := BookmarkRecord{
+			ID:      uint32(id),
+			URL:     sec.Fields["url"],
+			Title:   sec.Fields["title"],
+			Tags:    sec.Fields["tags"],
+			Created: 0,
+		}
+		if v := sec.Fields["icon"]; v != "" {
+			n, err := strconv.ParseInt(v, 0, 64)
+			if err != nil {
+				return nil, 0, 0, fmt.Errorf("bookmark %d has invalid icon %q", id, v)
+			}
+			rec.Icon = n
+		}
+		if v := sec.Fields["created"]; v != "" {
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil {
+				return nil, 0, 0, fmt.Errorf("bookmark %d has invalid created %q", id, v)
+			}
+			rec.Created = n
+		}
+		if v := sec.Fields["originalurl"]; v != "" {
+			rec.OriginalURL = v
+		}
+		if v := sec.Fields["notes"]; v != "" {
+			rec.Notes = v
+		}
+		if v := sec.Fields["identity"]; v != "" {
+			rec.Identity = v
+		}
+		if v := sec.Fields["parent"]; v != "" {
+			n, err := strconv.ParseUint(v, 10, 32)
+			if err != nil {
+				return nil, 0, 0, fmt.Errorf("bookmark %d has invalid parent %q", id, v)
+			}
+			rec.Parent = uint32(n)
+		}
+		if v := sec.Fields["order"]; v != "" {
+			n, err := strconv.ParseInt(v, 10, 32)
+			if err != nil {
+				return nil, 0, 0, fmt.Errorf("bookmark %d has invalid order %q", id, v)
+			}
+			rec.Order = int32(n)
+		}
+		records = append(records, rec)
+	}
+	return records, recent, maxID, nil
+}
+
+func parseIdentitiesINI(data []byte) ([]syncArchiveIdentity, error) {
+	_, sections, err := parseLagrangeINI(data)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]syncArchiveIdentity, 0, len(sections))
+	for _, sec := range sections {
+		fp := strings.ToLower(strings.TrimSpace(sec.Name))
+		if len(fp) != 64 {
+			continue // not a certificate fingerprint; ignore unknown tables
+		}
+		if _, err := hex.DecodeString(fp); err != nil {
+			continue
+		}
+		ident := syncArchiveIdentity{
+			Fingerprint: fp,
+			Notes:       sec.Fields["notes"],
+			CertPEM:     sec.Fields["cert"],
+			KeyPEM:      sec.Fields["key"],
+		}
+		if ident.CertPEM == "" || ident.KeyPEM == "" {
+			continue
+		}
+		for _, line := range strings.Split(sec.Fields["useurls"], "\n") {
+			if line = strings.TrimSpace(line); line != "" {
+				ident.UseURLs = append(ident.UseURLs, line)
+			}
+		}
+		out = append(out, ident)
+	}
+	return out, nil
+}
+
+// ---- storing the archive -----------------------------------------------------
+
+func (sm *SyncManager) loadState() SyncState {
+	var st SyncState
+	data, err := os.ReadFile(sm.statePath())
+	if err != nil {
+		return st
+	}
+	if err := json.Unmarshal(data, &st); err != nil {
+		logError("sync state: %v", err)
+		return SyncState{}
+	}
+	return st
+}
+
+func (sm *SyncManager) saveState(st SyncState) error {
+	if err := os.MkdirAll(sm.syncDir(), 0700); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(sm.statePath(), data, 0600)
+}
+
+// storeArchive writes every native file plus the original decrypted archive
+// (base.zip) under <config>/irilon/sync/. Validation has already happened.
+func (sm *SyncManager) storeArchive(archive *syncArchive, rawZip []byte, gen uint64, server, fp string) error {
+	dir := sm.syncDir()
+	archiveDir := filepath.Join(dir, "archive")
+	if err := os.MkdirAll(archiveDir, 0700); err != nil {
+		return err
+	}
+	names := make([]string, 0, len(archive.Entries))
+	for name := range archive.Entries {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if !safeArchiveEntryName(name) {
+			return fmt.Errorf("unsafe archive entry %q", name)
+		}
+		if err := writeFileAtomic(filepath.Join(archiveDir, name), archive.Entries[name], 0600); err != nil {
+			return err
+		}
+	}
+	// Remove files that the server no longer offers (only inside archive/).
+	if existing, err := os.ReadDir(archiveDir); err == nil {
+		want := map[string]bool{}
+		for _, n := range names {
+			want[n] = true
+		}
+		for _, e := range existing {
+			if !e.IsDir() && !want[e.Name()] {
+				os.Remove(filepath.Join(archiveDir, e.Name()))
+			}
+		}
+	}
+	if err := writeFileAtomic(filepath.Join(dir, "base.zip"), rawZip, 0600); err != nil {
+		return err
+	}
+	bookmarkCount := 0
+	for _, rec := range archive.Bookmarks {
+		if rec.URL != "" {
+			bookmarkCount++
+		}
+	}
+	st := SyncState{
+		Server:              server,
+		IdentityFingerprint: fp,
+		Generation:          gen,
+		LastSync:            time.Now().UTC().Format(time.RFC3339),
+		ArchiveSHA256:       sha256Hex(rawZip),
+		Files:               names,
+		BookmarkCount:       bookmarkCount,
+		IdentityCount:       len(archive.Identities),
+	}
+	return sm.saveState(st)
+}
+
+// ---- identity import ---------------------------------------------------------
+
+// UpsertCertificate adds or updates a certificate in certificates.json,
+// keyed by fingerprint.
+func (cm *CertificateManager) UpsertCertificate(c Certificate) error {
+	cm.mutex.Lock()
+	defer cm.mutex.Unlock()
+	data, err := os.ReadFile(cm.assocFilePath)
+	if err != nil {
+		return err
+	}
+	var certData struct {
+		Certificates []Certificate     `json:"certificates"`
+		Associations map[string]string `json:"associations"`
+	}
+	if err := json.Unmarshal(data, &certData); err != nil {
+		return err
+	}
+	if certData.Associations == nil {
+		certData.Associations = map[string]string{}
+	}
+	updated := false
+	for i := range certData.Certificates {
+		if certData.Certificates[i].Fingerprint == c.Fingerprint {
+			certData.Certificates[i] = c
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		certData.Certificates = append(certData.Certificates, c)
+	}
+	out, err := json.MarshalIndent(certData, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(cm.assocFilePath, out, 0600)
+}
+
+// AddAssociationIfMissing records domain -> fingerprint without overwriting
+// an existing choice the user made.
+func (cm *CertificateManager) AddAssociationIfMissing(domain, fingerprint string) error {
+	if domain == "" || fingerprint == "" {
+		return nil
+	}
+	cm.mutex.Lock()
+	defer cm.mutex.Unlock()
+	data, err := os.ReadFile(cm.assocFilePath)
+	if err != nil {
+		return err
+	}
+	var certData struct {
+		Certificates []Certificate     `json:"certificates"`
+		Associations map[string]string `json:"associations"`
+	}
+	if err := json.Unmarshal(data, &certData); err != nil {
+		return err
+	}
+	if certData.Associations == nil {
+		certData.Associations = map[string]string{}
+	}
+	if _, exists := certData.Associations[domain]; exists {
+		return nil
+	}
+	certData.Associations[domain] = fingerprint
+	out, err := json.MarshalIndent(certData, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(cm.assocFilePath, out, 0600)
+}
+
+// importSyncIdentities adds the synced Lagrange identities to the local
+// certificate store (additive: local identities are never deleted).
+func (sm *SyncManager) importSyncIdentities(idents []syncArchiveIdentity) int {
+	imported := 0
+	for _, ident := range idents {
+		certPEM := []byte(ident.CertPEM)
+		keyPEM := []byte(ident.KeyPEM)
+		if certPEM == nil || keyPEM == nil {
+			continue
+		}
+		tlsCert, err := tls.X509KeyPair(certPEM, keyPEM)
+		if err != nil {
+			logError("sync identity %s: invalid certificate/key: %v", ident.Fingerprint, err)
+			continue
+		}
+		if len(tlsCert.Certificate) == 0 {
+			continue
+		}
+		leaf, err := x509.ParseCertificate(tlsCert.Certificate[0])
+		if err != nil {
+			logError("sync identity %s: invalid certificate: %v", ident.Fingerprint, err)
+			continue
+		}
+		fp := sha256Hex(leaf.Raw)
+		if fp != ident.Fingerprint {
+			logError("sync identity %s: fingerprint does not match certificate (%s)", ident.Fingerprint, fp)
+			continue
+		}
+		cert := Certificate{
+			Subject:     leaf.Subject.String(),
+			Issuer:      leaf.Issuer.String(),
+			NotBefore:   leaf.NotBefore.Format(time.RFC3339),
+			NotAfter:    leaf.NotAfter.Format(time.RFC3339),
+			Fingerprint: fp,
+			CertPEM:     string(certPEM),
+			KeyPEM:      string(keyPEM),
+		}
+		if err := sm.certManager.UpsertCertificate(cert); err != nil {
+			logError("sync identity %s: %v", fp, err)
+			continue
+		}
+		for _, useURL := range ident.UseURLs {
+			u, err := url.Parse(useURL)
+			if err != nil || u.Hostname() == "" {
+				continue
+			}
+			if err := sm.certManager.AddAssociationIfMissing(u.Hostname(), fp); err != nil {
+				logError("sync identity %s: association: %v", fp, err)
+			}
+		}
+		imported++
+	}
+	return imported
+}
+
+// ---- manager status and sync -------------------------------------------------
+
+// Status describes configuration and last sync state for the settings page.
+func (sm *SyncManager) Status() SyncStatus {
+	status := SyncStatus{Syncing: sm.syncing.Load()}
+	if sm.settingsManager != nil {
+		if settings, err := sm.settingsManager.LoadSettings(); err == nil {
+			status.Enabled = settings.SyncEnabled
+			status.Server = settings.SyncServer
+		}
+	}
+	status.IdentityPath = sm.identityPath()
+	if _, err := os.Stat(status.IdentityPath); err == nil {
+		status.IdentityExists = true
+		if id, err := loadSyncIdentity(status.IdentityPath); err == nil {
+			status.IdentityValid = true
+			status.IdentityFingerprint = id.fingerprint
+		} else {
+			status.IdentityError = err.Error()
+		}
+	} else {
+		status.IdentityError = "identity file not found"
+	}
+	if strings.TrimSpace(status.Server) != "" {
+		if _, _, _, err := parseSyncServer(status.Server); err == nil {
+			status.ServerValid = true
+		} else {
+			status.ServerError = err.Error()
+		}
+	}
+	status.State = sm.loadState()
+	return status
+}
+
+// Sync pulls the full archive once (serialized; concurrent calls are refused).
+func (sm *SyncManager) Sync() (SyncStatus, error) {
+	if !sm.syncing.CompareAndSwap(false, true) {
+		return sm.Status(), fmt.Errorf("sync already running")
+	}
+	sm.mu.Lock()
+	err := sm.syncOnce()
+	sm.mu.Unlock()
+	if err != nil {
+		st := sm.loadState()
+		st.LastError = err.Error()
+		if saveErr := sm.saveState(st); saveErr != nil {
+			logError("sync: saving error state: %v", saveErr)
+		}
+	}
+	sm.syncing.Store(false)
+	return sm.Status(), err
+}
+
+func (sm *SyncManager) syncOnce() error {
+	settings, err := sm.settingsManager.LoadSettings()
+	if err != nil {
+		return fmt.Errorf("failed to load settings: %v", err)
+	}
+	server := strings.TrimSpace(settings.SyncServer)
+	if server == "" {
+		return fmt.Errorf("sync server is not configured")
+	}
+	if _, _, _, err := parseSyncServer(server); err != nil {
+		return err
+	}
+	id, err := loadSyncIdentity(sm.identityPath())
+	if err != nil {
+		return err
+	}
+	st := sm.loadState()
+	baseGen := st.Generation
+	if st.Server != server || st.IdentityFingerprint != id.fingerprint {
+		// Different account or server: the old generation is meaningless.
+		baseGen = 0
+	}
+	unchanged, newGen, wire, err := syncFetchData(server, id, sm.knownHosts, baseGen)
+	if err != nil {
+		return err
+	}
+	if unchanged {
+		st.Server = server
+		st.IdentityFingerprint = id.fingerprint
+		st.LastSync = time.Now().UTC().Format(time.RFC3339)
+		st.LastError = ""
+		return sm.saveState(st)
+	}
+	if newGen < baseGen {
+		return fmt.Errorf("sync server generation went backwards (%d after %d)", newGen, baseGen)
+	}
+	if newGen == 0 && len(wire) == 0 {
+		// Account exists on the server but nothing has been uploaded yet.
+		st.Server = server
+		st.IdentityFingerprint = id.fingerprint
+		st.Generation = 0
+		st.LastSync = time.Now().UTC().Format(time.RFC3339)
+		st.LastError = ""
+		return sm.saveState(st)
+	}
+	plain, err := decryptSyncData(wire, id.seed)
+	if err != nil {
+		return err
+	}
+	archive, err := parseSyncArchive(plain)
+	if err != nil {
+		return err
+	}
+	// Everything above was validated before touching local data (safeguard).
+	imported := sm.importSyncIdentities(archive.Identities)
+	if err := sm.storeArchive(archive, plain, newGen, server, id.fingerprint); err != nil {
+		return fmt.Errorf("failed to store sync archive: %v", err)
+	}
+	if sm.bookmarkStore != nil {
+		if _, err := sm.bookmarkStore.ReplaceSynced(archive.Bookmarks, archive.MaxBookmarkID, archive.RecentFolder); err != nil {
+			return fmt.Errorf("failed to import synced bookmarks: %v", err)
+		}
+	}
+	// storeArchive wrote state before bookmarks; rewrite state with the
+	// success timestamp now that bookmarks are safely saved.
+	st = sm.loadState()
+	st.LastError = ""
+	if saveErr := sm.saveState(st); saveErr != nil {
+		return saveErr
+	}
+	if imported != len(archive.Identities) {
+		logError("sync: imported %d of %d identities", imported, len(archive.Identities))
+	}
+	return nil
+}
+
+// ---- frontend messages -------------------------------------------------------
+
+type syncResponseMessage struct {
+	Success bool       `json:"success"`
+	Error   string     `json:"error,omitempty"`
+	Message string     `json:"message,omitempty"`
+	Status  SyncStatus `json:"status"`
+}
+
+func sendSyncStatus(replier *BackendReplier, msgType uint32, status SyncStatus) {
+	data, err := json.Marshal(status)
+	if err != nil {
+		return
+	}
+	if err := replier.SendMessage(msgType, string(data)); err != nil {
+		logError("%v", err)
+	}
+}
+
+func (b *GeminiBackend) handleSyncStatus(replier *BackendReplier) {
+	if b.syncManager == nil {
+		sendSyncStatus(replier, SYNC_RESPONSE, SyncStatus{})
+		return
+	}
+	sendSyncStatus(replier, SYNC_STATUS_RESPONSE, b.syncManager.Status())
+}
+
+// handleSyncNow runs a sync in the calling goroutine and reports the result.
+func (b *GeminiBackend) handleSyncNow(replier *BackendReplier) {
+	if b.syncManager == nil {
+		sendSyncStatus(replier, SYNC_RESPONSE, SyncStatus{})
+		return
+	}
+	status, err := b.syncManager.Sync()
+	resp := syncResponseMessage{Success: err == nil, Status: status}
+	if err != nil {
+		resp.Error = err.Error()
+	} else {
+		resp.Message = "Synced"
+	}
+	data, mErr := json.Marshal(resp)
+	if mErr != nil {
+		return
+	}
+	if sErr := replier.SendMessage(SYNC_RESPONSE, string(data)); sErr != nil {
+		logError("%v", sErr)
+	}
+	if err == nil && b.bookmarkStore != nil {
+		if bookmarks, lErr := b.bookmarkStore.List(); lErr == nil {
+			b.sendBookmarkResponse(replier, BookmarkResponse{Success: true, Bookmarks: bookmarks})
+		}
+	}
+}
+
+// maybeAutoSync pulls once per app launch when sync is enabled and configured.
+func (b *GeminiBackend) maybeAutoSync(replier *BackendReplier) {
+	if b.syncManager == nil || !b.autoSyncStarted.CompareAndSwap(false, true) {
+		return
+	}
+	settings, err := b.settingsManager.LoadSettings()
+	if err != nil || !settings.SyncEnabled || strings.TrimSpace(settings.SyncServer) == "" {
+		return
+	}
+	if _, err := os.Stat(b.syncManager.identityPath()); err != nil {
+		return
+	}
+	go b.handleSyncNow(replier)
+}

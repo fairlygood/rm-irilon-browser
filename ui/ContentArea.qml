@@ -27,6 +27,8 @@ Rectangle {
     signal associationListRequested()
     signal saveSettingsRequested(var settings)
     signal deleteBookmarkRequested(string url)
+    signal syncStatusRequested()
+    signal syncNowRequested()
 
     function unloading() {
     }
@@ -103,6 +105,12 @@ Rectangle {
         }
     }
 
+    function updateSyncStatus(status) {
+        if (settingsPage) {
+            settingsPage.updateSyncStatus(status)
+        }
+    }
+
     // Settings page (shown when showSettingsPage is true)
     SettingsPage {
         id: settingsPage
@@ -129,6 +137,12 @@ Rectangle {
         }
         onRequestAssociationList: {
             associationListRequested()
+        }
+        onRequestSyncStatus: {
+            syncStatusRequested()
+        }
+        onSyncNow: {
+            syncNowRequested()
         }
     }
 

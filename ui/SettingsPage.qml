@@ -13,6 +13,9 @@ Rectangle {
     property int textSize: 18
     property string proxyUrl: ""
     property int proxyPort: 0
+    property bool syncEnabled: false
+    property string syncServer: ""
+    property var syncStatus: ({})
     property string currentTab: "general"  // Default tab
     property var certificates: []
     property var certificateAssociations: ({})
@@ -31,6 +34,8 @@ Rectangle {
     signal deleteAssociation(string domain)
     signal requestCertificateList()
     signal requestAssociationList()
+    signal requestSyncStatus()
+    signal syncNow()
     signal saveSettings(var settings)
 
     function unloading() {
@@ -61,6 +66,44 @@ Rectangle {
             proxyPort = settings.proxyPort
             proxyPortField.text = settings.proxyPort.toString()
         }
+        if (settings.syncEnabled !== undefined) {
+            syncEnabled = settings.syncEnabled === true
+        }
+        if (settings.syncServer !== undefined) {
+            syncServer = settings.syncServer
+            syncServerField.text = settings.syncServer
+        }
+    }
+
+    function updateSyncStatus(status) {
+        syncStatus = status || ({})
+    }
+
+    function syncIdentityText() {
+        var st = syncStatus || ({})
+        if (st.identityValid)
+            return "Identity loaded: " + (st.identityFingerprint || "").substring(0, 16) + "..."
+        return "Identity: " + (st.identityError || "not configured")
+    }
+
+    function syncStateText() {
+        var st = syncStatus || ({})
+        var state = st.state || ({})
+        if (st.syncing)
+            return "Syncing..."
+        if (!st.serverValid && st.server && st.server.length > 0)
+            return "Server URL error: " + (st.serverError || "invalid")
+        if (state.lastError && state.lastError.length > 0)
+            return "Last error: " + state.lastError
+        if (state.lastSync && state.lastSync.length > 0) {
+            var line = "Last sync: " + state.lastSync
+            if (state.generation)
+                line += "\nGeneration " + state.generation + " · " + (state.bookmarkCount || 0) + " bookmarks · " + (state.identityCount || 0) + " identities"
+            if (state.files && state.files.length > 0)
+                line += "\nStored files: " + state.files.join(", ")
+            return line
+        }
+        return "Not synced yet."
     }
 
     // Update certificates list
@@ -206,6 +249,25 @@ Rectangle {
                             
                         requestCertificateList()
                         requestAssociationList()
+                    }
+                }
+
+                Button {
+                    text: "Sync"
+                    font.family: "Maple Mono"
+                    font.pixelSize: Math.round(14 * scaleFactor)
+                    padding: 10 * scaleFactor
+                    leftPadding: 20 * scaleFactor
+                    rightPadding: 20 * scaleFactor
+                    implicitHeight: 36 * scaleFactor
+                    background: Rectangle {
+                        color: currentTab === "sync" ? "#e0e0e0" : "#ffffff"
+                        border.color: "#000000"
+                        border.width: 2
+                    }
+                    onClicked: {
+                        currentTab = "sync"
+                        requestSyncStatus()
                     }
                 }
 
@@ -571,7 +633,9 @@ Rectangle {
                             "padding": parseInt(paddingField.text) || 60,
                             "textSize": parseInt(textSizeField.text) || 18,
                             "proxyUrl": proxyUrlField.text,
-                            "proxyPort": parseInt(proxyPortField.text) || 0
+                            "proxyPort": parseInt(proxyPortField.text) || 0,
+                            "syncEnabled": settingsPage.syncEnabled,
+                            "syncServer": settingsPage.syncServer
                         }
                         saveSettings(settings)
                         settingsSavedDialog.visible = true
@@ -774,6 +838,231 @@ Rectangle {
                             }
                         }
 
+                    }
+                }
+
+                // SYNC TAB CONTENT
+                Rectangle {
+                    width: parent.width - parent.leftPadding - parent.rightPadding
+                    height: childrenRect.height
+                    visible: currentTab === "sync"
+                    color: "transparent"
+
+                    Column {
+                        width: parent.width
+                        spacing: 20 * scaleFactor
+
+                        Text {
+                            text: "Lagrange Sync"
+                            font.family: "Maple Mono"
+                            font.pixelSize: Math.round(16 * scaleFactor)
+                            font.bold: true
+                        }
+
+                        Text {
+                            text: "Pulls bookmarks and identities from a Lagrange sync server. This is read-only: changes on this tablet are not uploaded yet."
+                            font.family: "Maple Mono"
+                            font.pixelSize: Math.round(12 * scaleFactor)
+                            color: "#555555"
+                            wrapMode: Text.WordWrap
+                            width: parent.width
+                        }
+
+                        Button {
+                            id: syncEnabledButton
+                            text: settingsPage.syncEnabled ? "Sync on launch: ON" : "Sync on launch: OFF"
+                            font.family: "Maple Mono"
+                            font.pixelSize: Math.round(13 * scaleFactor)
+                            padding: 10 * scaleFactor
+                            leftPadding: 20 * scaleFactor
+                            rightPadding: 20 * scaleFactor
+                            implicitHeight: 36 * scaleFactor
+                            background: Rectangle {
+                                color: settingsPage.syncEnabled ? "#e0e0e0" : "#ffffff"
+                                border.color: "#000000"
+                                border.width: 2
+                            }
+                            onClicked: settingsPage.syncEnabled = !settingsPage.syncEnabled
+                        }
+
+                        Row {
+                            width: parent.width
+                            spacing: 10 * scaleFactor
+
+                            Text {
+                                text: "Server:"
+                                font.family: "Maple Mono"
+                                font.pixelSize: Math.round(14 * scaleFactor)
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+
+                            TextField {
+                                id: syncServerField
+                                width: parent.width - 110 * scaleFactor
+                                height: 36 * scaleFactor
+                                leftPadding: 10 * scaleFactor
+                                font.family: "Maple Mono"
+                                font.pixelSize: Math.round(14 * scaleFactor)
+                                text: settingsPage.syncServer
+                                selectByMouse: true
+                                placeholderText: "gemini://sync.example.com:1965"
+                                background: Rectangle {
+                                    color: "#ffffff"
+                                    border.color: "#000000"
+                                    border.width: 2
+                                }
+                                onAccepted: syncServerField.focus = false
+                            }
+                        }
+
+                        Column {
+                            width: parent.width
+                            spacing: 4 * scaleFactor
+
+                            Text {
+                                text: "Identity file: ~/.config/irilon/sync-identity.pem"
+                                font.family: "Maple Mono"
+                                font.pixelSize: Math.round(12 * scaleFactor)
+                                color: "#555555"
+                                wrapMode: Text.WordWrap
+                                width: parent.width
+                            }
+                            Text {
+                                text: "Export your sync identity from Lagrange and copy the PEM file there."
+                                font.family: "Maple Mono"
+                                font.pixelSize: Math.round(11 * scaleFactor)
+                                color: "#666666"
+                                wrapMode: Text.WordWrap
+                                width: parent.width
+                            }
+                            Text {
+                                text: settingsPage.syncIdentityText()
+                                font.family: "Maple Mono"
+                                font.pixelSize: Math.round(12 * scaleFactor)
+                                color: "#000000"
+                                wrapMode: Text.WrapAnywhere
+                                width: parent.width
+                            }
+                        }
+
+                        Row {
+                            spacing: 12 * scaleFactor
+
+                            Button {
+                                id: syncSaveButton
+                                text: "Save"
+                                font.family: "Maple Mono"
+                                font.pixelSize: Math.round(14 * scaleFactor)
+                                padding: 10 * scaleFactor
+                                leftPadding: 20 * scaleFactor
+                                rightPadding: 20 * scaleFactor
+                                implicitHeight: 36 * scaleFactor
+                                background: Rectangle {
+                                    color: syncSaveButton.pressed ? "#000000" : "#ffffff"
+                                    border.color: "#000000"
+                                    border.width: 2
+                                }
+                                contentItem: Text {
+                                    text: syncSaveButton.text
+                                    font: syncSaveButton.font
+                                    color: syncSaveButton.pressed ? "#ffffff" : "#000000"
+                                    horizontalAlignment: Text.AlignHCenter
+                                    verticalAlignment: Text.AlignVCenter
+                                }
+                                onClicked: {
+                                    settingsPage.syncServer = syncServerField.text.trim()
+                                    var settings = {
+                                        "homepage": homepageField.text,
+                                        "padding": parseInt(paddingField.text) || 60,
+                                        "textSize": parseInt(textSizeField.text) || 18,
+                                        "proxyUrl": proxyUrlField.text,
+                                        "proxyPort": parseInt(proxyPortField.text) || 0,
+                                        "syncEnabled": settingsPage.syncEnabled,
+                                        "syncServer": settingsPage.syncServer
+                                    }
+                                    saveSettings(settings)
+                                    syncServerField.focus = false
+                                    settingsSavedDialog.visible = true
+                                    hideTimer.restart()
+                                    requestSyncStatus()
+                                }
+                            }
+
+                            Button {
+                                id: syncNowButton
+                                enabled: !(settingsPage.syncStatus && settingsPage.syncStatus.syncing === true)
+                                text: enabled ? "Sync Now" : "Syncing..."
+                                font.family: "Maple Mono"
+                                font.pixelSize: Math.round(14 * scaleFactor)
+                                padding: 10 * scaleFactor
+                                leftPadding: 20 * scaleFactor
+                                rightPadding: 20 * scaleFactor
+                                implicitHeight: 36 * scaleFactor
+                                opacity: enabled ? 1.0 : 0.4
+                                background: Rectangle {
+                                    color: syncNowButton.pressed ? "#000000" : "#ffffff"
+                                    border.color: "#000000"
+                                    border.width: 2
+                                }
+                                contentItem: Text {
+                                    text: syncNowButton.text
+                                    font: syncNowButton.font
+                                    color: syncNowButton.pressed ? "#ffffff" : "#000000"
+                                    horizontalAlignment: Text.AlignHCenter
+                                    verticalAlignment: Text.AlignVCenter
+                                }
+                                onClicked: {
+                                    settingsPage.syncServer = syncServerField.text.trim()
+                                    // Persist the server/enable setting first; the backend reads settings.json.
+                                    var settings = {
+                                        "homepage": homepageField.text,
+                                        "padding": parseInt(paddingField.text) || 60,
+                                        "textSize": parseInt(textSizeField.text) || 18,
+                                        "proxyUrl": proxyUrlField.text,
+                                        "proxyPort": parseInt(proxyPortField.text) || 0,
+                                        "syncEnabled": settingsPage.syncEnabled,
+                                        "syncServer": settingsPage.syncServer
+                                    }
+                                    saveSettings(settings)
+                                    syncServerField.focus = false
+                                    syncNow()
+                                }
+                            }
+
+                            Button {
+                                id: syncRefreshButton
+                                text: "Refresh"
+                                font.family: "Maple Mono"
+                                font.pixelSize: Math.round(14 * scaleFactor)
+                                padding: 10 * scaleFactor
+                                leftPadding: 20 * scaleFactor
+                                rightPadding: 20 * scaleFactor
+                                implicitHeight: 36 * scaleFactor
+                                background: Rectangle {
+                                    color: syncRefreshButton.pressed ? "#000000" : "#ffffff"
+                                    border.color: "#000000"
+                                    border.width: 2
+                                }
+                                contentItem: Text {
+                                    text: syncRefreshButton.text
+                                    font: syncRefreshButton.font
+                                    color: syncRefreshButton.pressed ? "#ffffff" : "#000000"
+                                    horizontalAlignment: Text.AlignHCenter
+                                    verticalAlignment: Text.AlignVCenter
+                                }
+                                onClicked: requestSyncStatus()
+                            }
+                        }
+
+                        Text {
+                            text: settingsPage.syncStateText()
+                            font.family: "Maple Mono"
+                            font.pixelSize: Math.round(12 * scaleFactor)
+                            color: "#000000"
+                            wrapMode: Text.WordWrap
+                            width: parent.width
+                            lineHeight: 1.3
+                        }
                     }
                 }
 

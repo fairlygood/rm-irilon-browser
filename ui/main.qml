@@ -110,6 +110,7 @@ Rectangle {
     function requestStartupState() {
         endpoint.sendMessage(701, "{}") // SETTINGS_GET
         endpoint.sendMessage(801, "{}") // SESSION_GET
+        endpoint.sendMessage(901, "{}") // SYNC_STATUS_GET
     }
 
     Timer {
@@ -438,6 +439,13 @@ Rectangle {
                     rollbackNavigation()
                     certificateExpiredDialog.expiredUrl = expiredPage
                     certificateExpiredDialog.visible = true
+                } else if (type === 902) {  // SYNC_STATUS_RESPONSE
+                    var status = JSON.parse(contents)
+                    if (status) browserWindow.updateSyncStatus(status)
+                } else if (type === 904) {  // SYNC_RESPONSE
+                    var syncResult = JSON.parse(contents)
+                    if (syncResult && syncResult.status)
+                        browserWindow.updateSyncStatus(syncResult.status)
                 }
             } catch (e) {
                 console.warn("irilon: message handler error: " + e)
@@ -460,6 +468,13 @@ Rectangle {
         showSettingsPage: false
         canGoBack: mainWindow.historyIndex > 0
         canGoForward: mainWindow.historyIndex < mainWindow.history.length - 1
+
+        onSyncStatusRequested: {
+            endpoint.sendMessage(901, "{}") // SYNC_STATUS_GET
+        }
+        onSyncNowRequested: {
+            endpoint.sendMessage(903, "{}") // SYNC_NOW
+        }
 
         Component.onCompleted: {
         }

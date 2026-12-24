@@ -82,6 +82,12 @@ const (
 	SESSION_RESPONSE = 802 // Backend sends the saved session
 	SESSION_SAVE     = 803 // Frontend sends the updated session
 
+	// Lagrange sync client
+	SYNC_STATUS_GET      = 901 // Frontend requests sync configuration/status
+	SYNC_STATUS_RESPONSE = 902 // Backend sends sync status
+	SYNC_NOW             = 903 // Frontend asks to run a sync immediately
+	SYNC_RESPONSE        = 904 // Backend reports sync result + status
+
 	// Inline image message types
 	INLINE_IMAGE_REQUEST  = 150 // Frontend requests inline image fetch
 	INLINE_IMAGE_RESPONSE = 151 // Backend sends inline image data
@@ -159,6 +165,8 @@ type Settings struct {
 	BypassedURLs []string   `json:"bypassedUrls,omitempty"`
 	ProxyURL     string     `json:"proxyUrl"`
 	ProxyPort    int        `json:"proxyPort"`
+	SyncEnabled  bool       `json:"syncEnabled,omitempty"`
+	SyncServer   string     `json:"syncServer,omitempty"`
 }
 
 // SettingsResponse represents the response structure for settings operations
@@ -1115,6 +1123,9 @@ type GeminiBackend struct {
 	knownHosts         *KnownHosts
 	pageCache          *PageCache
 	session            *SessionStore
+	bookmarkStore      *BookmarkStore
+	syncManager        *SyncManager
+	autoSyncStarted    atomic.Bool
 	bypassedURLs       map[string]bool // Hosts that have bypassed certificate validation
 	bypassedURLsMutex  sync.RWMutex    // Mutex to protect bypassedURLs map
 	// requestSeq identifies the latest navigation request: fetches run in
@@ -1148,6 +1159,7 @@ func (b *GeminiBackend) HandleMessage(replier *BackendReplier, message Message) 
 		// the frontend does not depend on its own first request winning the
 		// race against the backend connecting to AppLoad.
 		b.handleGetSettings(replier)
+		b.maybeAutoSync(replier)
 	case MSG_SYSTEM_TERMINATE:
 		// Frontend terminating - no logging needed
 	case GEMINI_REQUEST:
@@ -1205,164 +1217,70 @@ func (b *GeminiBackend) HandleMessage(replier *BackendReplier, message Message) 
 		b.handleGetSession(replier)
 	case SESSION_SAVE:
 		b.handleSaveSession(message.Content)
+	case SYNC_STATUS_GET:
+		b.handleSyncStatus(replier)
+	case SYNC_NOW:
+		go b.handleSyncNow(replier)
 	}
 }
 
-// handleAddBookmark handles adding a new bookmark
+// handleAddBookmark adds a local bookmark to bookmarks.json.
 func (b *GeminiBackend) handleAddBookmark(replier *BackendReplier, content string) {
-	// Parse content as JSON: {"title": "Page Title", "url": "gemini://..."}
 	var bookmarkData struct {
 		Title string `json:"title"`
 		URL   string `json:"url"`
 	}
-
 	if err := json.Unmarshal([]byte(content), &bookmarkData); err != nil {
-		response := BookmarkResponse{
+		b.sendBookmarkResponse(replier, BookmarkResponse{
 			Success: false,
 			Error:   fmt.Sprintf("Failed to parse bookmark data: %v", err),
-		}
-		b.sendBookmarkResponse(replier, response)
+		})
 		return
 	}
-
-	// Load current settings
-	settings, err := b.settingsManager.LoadSettings()
+	bookmarks, err := b.bookmarkStore.Add(bookmarkData.Title, bookmarkData.URL)
 	if err != nil {
-		response := BookmarkResponse{
-			Success: false,
-			Error:   fmt.Sprintf("Failed to load settings: %v", err),
-		}
-		b.sendBookmarkResponse(replier, response)
+		current, _ := b.bookmarkStore.List()
+		b.sendBookmarkResponse(replier, BookmarkResponse{
+			Success:   false,
+			Bookmarks: current,
+			Error:     err.Error(),
+		})
 		return
 	}
-
-	// Check if bookmark already exists
-	for _, bookmark := range settings.Bookmarks {
-		if bookmark.URL == bookmarkData.URL {
-			response := BookmarkResponse{
-				Success: false,
-				Error:   fmt.Sprintf("Bookmark already exists for URL: %s", bookmarkData.URL),
-			}
-			b.sendBookmarkResponse(replier, response)
-			return
-		}
-	}
-
-	// Add new bookmark
-	newBookmark := Bookmark{
-		Title:     bookmarkData.Title,
-		URL:       bookmarkData.URL,
-		DateAdded: time.Now().UTC().Format(time.RFC3339),
-	}
-
-	settings.Bookmarks = append(settings.Bookmarks, newBookmark)
-
-	// Save updated settings
-	if err := b.settingsManager.SaveSettings(settings); err != nil {
-		response := BookmarkResponse{
-			Success: false,
-			Error:   fmt.Sprintf("Failed to save bookmark: %v", err),
-		}
-		b.sendBookmarkResponse(replier, response)
-		return
-	}
-
-	response := BookmarkResponse{
-		Success:   true,
-		Bookmarks: settings.Bookmarks,
-	}
-	b.sendBookmarkResponse(replier, response)
+	b.sendBookmarkResponse(replier, BookmarkResponse{Success: true, Bookmarks: bookmarks})
 }
 
-// handleRemoveBookmark handles removing a bookmark
-func (b *GeminiBackend) handleRemoveBookmark(replier *BackendReplier, url string) {
-	// Validate URL parameter
-	if url == "" {
-		response := BookmarkResponse{
+// handleRemoveBookmark removes a bookmark by URL.
+func (b *GeminiBackend) handleRemoveBookmark(replier *BackendReplier, rawURL string) {
+	if rawURL == "" {
+		b.sendBookmarkResponse(replier, BookmarkResponse{
 			Success: false,
 			Error:   "URL parameter is required",
-		}
-		b.sendBookmarkResponse(replier, response)
+		})
 		return
 	}
-
-	// Load current settings
-	settings, err := b.settingsManager.LoadSettings()
+	bookmarks, err := b.bookmarkStore.RemoveByURL(rawURL)
 	if err != nil {
-		response := BookmarkResponse{
-			Success: false,
-			Error:   fmt.Sprintf("Failed to load settings: %v", err),
-		}
-		b.sendBookmarkResponse(replier, response)
-		return
-	}
-
-	// Find and remove bookmark
-	found := false
-	newBookmarks := []Bookmark{}
-	for _, bookmark := range settings.Bookmarks {
-		if bookmark.URL == url {
-			found = true
-			// Skip this bookmark (effectively removing it)
-			continue
-		}
-		newBookmarks = append(newBookmarks, bookmark)
-	}
-
-	if !found {
-		// Even if bookmark not found, send back the current list of bookmarks
-		// to ensure frontend has the correct state
-		response := BookmarkResponse{
-			Success:   true, // Operation completed successfully even if bookmark wasn't found
-			Bookmarks: settings.Bookmarks,
-			Error:     fmt.Sprintf("Bookmark not found for URL: %s", url),
-		}
-		b.sendBookmarkResponse(replier, response)
-		return
-	}
-
-	// Update bookmarks in settings
-	settings.Bookmarks = newBookmarks
-
-	// Save updated settings
-	if err := b.settingsManager.SaveSettings(settings); err != nil {
-		response := BookmarkResponse{
+		b.sendBookmarkResponse(replier, BookmarkResponse{
 			Success: false,
 			Error:   fmt.Sprintf("Failed to save bookmarks: %v", err),
-		}
-		b.sendBookmarkResponse(replier, response)
+		})
 		return
 	}
-
-	// Send the updated list of bookmarks
-	response := BookmarkResponse{
-		Success:   true,
-		Bookmarks: settings.Bookmarks,
-	}
-	b.sendBookmarkResponse(replier, response)
+	b.sendBookmarkResponse(replier, BookmarkResponse{Success: true, Bookmarks: bookmarks})
 }
 
-// handleListBookmarks handles listing all bookmarks
+// handleListBookmarks returns all bookmarks.
 func (b *GeminiBackend) handleListBookmarks(replier *BackendReplier) {
-	// Load settings to get bookmarks
-	settings, err := b.settingsManager.LoadSettings()
+	bookmarks, err := b.bookmarkStore.List()
 	if err != nil {
-		response := BookmarkResponse{
+		b.sendBookmarkResponse(replier, BookmarkResponse{
 			Success: false,
-			Error:   fmt.Sprintf("Failed to load settings: %v", err),
-		}
-		b.sendBookmarkResponse(replier, response)
+			Error:   fmt.Sprintf("Failed to load bookmarks: %v", err),
+		})
 		return
 	}
-
-	// Use bookmarks from settings
-	bookmarks := settings.Bookmarks
-
-	response := BookmarkResponse{
-		Success:   true,
-		Bookmarks: bookmarks,
-	}
-	b.sendBookmarkResponse(replier, response)
+	b.sendBookmarkResponse(replier, BookmarkResponse{Success: true, Bookmarks: bookmarks})
 }
 
 // sendBookmarkResponse sends a bookmark response to the frontend
@@ -1371,9 +1289,7 @@ func (b *GeminiBackend) sendBookmarkResponse(replier *BackendReplier, response B
 	if err != nil {
 		return
 	}
-
-	err = replier.SendMessage(BOOKMARK_RESPONSE, string(jsonResponse))
-	if err != nil {
+	if err := replier.SendMessage(BOOKMARK_RESPONSE, string(jsonResponse)); err != nil {
 		logError("%v", err)
 	}
 }
@@ -1824,8 +1740,17 @@ func (b *GeminiBackend) sendCertificateSelectRequest(replier *BackendReplier, ge
 
 // handleSaveSettings handles saving updated settings
 func (b *GeminiBackend) handleSaveSettings(replier *BackendReplier, content string) {
-	// Parse content as JSON settings object
-	var newSettings Settings
+	// Parse content as JSON settings object. Sync fields are pointers so an
+	// older/partial payload (e.g. the General tab) cannot clear them.
+	var newSettings struct {
+		Padding     int     `json:"padding"`
+		TextSize    int     `json:"textSize"`
+		Homepage    string  `json:"homepage"`
+		ProxyURL    string  `json:"proxyUrl"`
+		ProxyPort   int     `json:"proxyPort"`
+		SyncEnabled *bool   `json:"syncEnabled"`
+		SyncServer  *string `json:"syncServer"`
+	}
 	if err := json.Unmarshal([]byte(content), &newSettings); err != nil {
 		response := SettingsResponse{
 			Success: false,
@@ -1853,6 +1778,12 @@ func (b *GeminiBackend) handleSaveSettings(replier *BackendReplier, content stri
 	currentSettings.Homepage = newSettings.Homepage
 	currentSettings.ProxyURL = newSettings.ProxyURL
 	currentSettings.ProxyPort = newSettings.ProxyPort
+	if newSettings.SyncEnabled != nil {
+		currentSettings.SyncEnabled = *newSettings.SyncEnabled
+	}
+	if newSettings.SyncServer != nil {
+		currentSettings.SyncServer = strings.TrimSpace(*newSettings.SyncServer)
+	}
 
 	// Save updated settings
 	if err := b.settingsManager.SaveSettings(currentSettings); err != nil {
@@ -1893,6 +1824,8 @@ func (b *GeminiBackend) handleGetSettings(replier *BackendReplier) {
 		BypassedURLs: settings.BypassedURLs,
 		ProxyURL:     settings.ProxyURL,
 		ProxyPort:    settings.ProxyPort,
+		SyncEnabled:  settings.SyncEnabled,
+		SyncServer:   settings.SyncServer,
 	}
 
 	response := SettingsResponse{
@@ -2773,12 +2706,23 @@ func main() {
 		}
 	}
 
+	bookmarkStore, err := NewBookmarkStore(certificateManager.certDir, settingsManager)
+	if err != nil {
+		logError("bookmark store: %v", err)
+		os.Exit(1)
+	}
+
+	knownHosts := NewKnownHosts(filepath.Join(certificateManager.certDir, "known_hosts.json"))
+	syncManager := NewSyncManager(certificateManager.certDir, settingsManager, bookmarkStore, certificateManager, knownHosts)
+
 	backend := &GeminiBackend{
 		certificateManager: certificateManager,
 		settingsManager:    settingsManager,
-		knownHosts:         NewKnownHosts(filepath.Join(certificateManager.certDir, "known_hosts.json")),
+		knownHosts:         knownHosts,
 		pageCache:          pageCache,
 		session:            NewSessionStore(filepath.Join(certificateManager.certDir, "session.json")),
+		bookmarkStore:      bookmarkStore,
+		syncManager:        syncManager,
 		bypassedURLs:       make(map[string]bool),
 	}
 

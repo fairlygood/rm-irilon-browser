@@ -142,6 +142,8 @@ Rectangle {
     signal saveSettingsRequested(var settings)
     signal deleteBookmarkRequested(string url)
     signal pageInfoRequested()
+    signal syncStatusRequested()
+    signal syncNowRequested()
 
     function unloading() {
     }
@@ -175,6 +177,10 @@ Rectangle {
 
     function updateBookmarksPage(bookmarks) {
         contentArea.updateBookmarksPage(bookmarks)
+    }
+
+    function updateSyncStatus(status) {
+        contentArea.updateSyncStatus(status)
     }
 
     // Font loaders
@@ -280,6 +286,12 @@ Rectangle {
             onSaveSettingsRequested: (settings) => {
                 // Send settings to backend
                 endpoint.sendMessage(702, JSON.stringify(settings)) // SETTINGS_SAVE
+            }
+            onSyncStatusRequested: {
+                browserWindow.syncStatusRequested()
+            }
+            onSyncNowRequested: {
+                browserWindow.syncNowRequested()
             }
         }
 

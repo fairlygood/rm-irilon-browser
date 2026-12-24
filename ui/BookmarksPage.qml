@@ -89,7 +89,14 @@ Rectangle {
                     font.family: "Maple Mono"
                     font.pixelSize: Math.round(16 * scaleFactor)
                     color: "#000000"
-                    horizontalAlignment: Text.AlignHCenter
+                }
+
+                Text {
+                    text: bookmarkModel.count + (bookmarkModel.count === 1 ? " site" : " sites")
+                    font.family: "Maple Mono"
+                    font.pixelSize: Math.round(12 * scaleFactor)
+                    color: "#555555"
+                    Layout.alignment: Qt.AlignVCenter
                 }
             }
         }
@@ -103,26 +110,35 @@ Rectangle {
             Column {
                 id: bookmarksList
                 width: bookmarksPage.width
-                spacing: 5 * scaleFactor
+                spacing: 8 * scaleFactor
                 leftPadding: 20 * scaleFactor
                 rightPadding: 20 * scaleFactor
-                topPadding: 20 * scaleFactor
+                topPadding: 16 * scaleFactor
+                bottomPadding: 24 * scaleFactor
+
+                Item {
+                    height: 1
+                    width: 1
+                }
 
                 Text {
-                    width: parent.width
-                    horizontalAlignment: Text.AlignHCenter
-                    text: "No bookmarks yet"
-                    font.family: "Maple Mono"
-                    font.pixelSize: Math.round(14 * bookmarksPage.scaleFactor)
-                    color: "#666666"
-                    topPadding: 40 * bookmarksPage.scaleFactor
+                    width: bookmarksPage.width - 40 * bookmarksPage.scaleFactor
                     visible: bookmarkModel.count === 0
+                    topPadding: 30 * bookmarksPage.scaleFactor
+                    horizontalAlignment: Text.AlignHCenter
+                    text: "No bookmarks yet.\nTap the bookmark icon on a page to save it here."
+                    font.family: "Maple Mono"
+                    font.pixelSize: Math.round(13 * bookmarksPage.scaleFactor)
+                    color: "#666666"
+                    wrapMode: Text.WordWrap
+                    lineHeight: 1.4
                 }
 
                 Repeater {
                     model: bookmarkModel
 
                     delegate: BookmarkItem {
+                        width: bookmarksPage.width - 40 * bookmarksPage.scaleFactor
                         scaleFactor: bookmarksPage.scaleFactor
                         bookmarkTitle: title
                         bookmarkUrl: url

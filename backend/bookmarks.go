@@ -1,0 +1,326 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+	"time"
+)
+
+// BookmarkRecord is a bookmark in a Lagrange-compatible shape. The Lagrange
+// sync archive stores bookmarks as numeric-ID records with these fields and
+// folders are records with an empty URL arranged by parent/order. Keeping the
+// shape means synced data round-trips without losing folders/tags/notes, even
+// though the current UI only shows title and URL.
+type BookmarkRecord struct {
+	ID          uint32 `json:"id"`
+	URL         string `json:"url"`
+	Title       string `json:"title"`
+	Tags        string `json:"tags,omitempty"`
+	Icon        int64  `json:"icon,omitempty"`
+	Created     int64  `json:"created,omitempty"`
+	OriginalURL string `json:"originalUrl,omitempty"`
+	Notes       string `json:"notes,omitempty"`
+	Identity    string `json:"identity,omitempty"`
+	Parent      uint32 `json:"parent,omitempty"`
+	Order       int32  `json:"order,omitempty"`
+	// Source is "local" for bookmarks added in irilon and "sync" for records
+	// imported from the sync server. Pull-only sync replaces "sync" records
+	// while leaving local bookmarks alone.
+	Source string `json:"source,omitempty"`
+}
+
+const (
+	bookmarkSourceLocal = "local"
+	bookmarkSourceSync  = "sync"
+)
+
+type bookmarksFile struct {
+	Format        int              `json:"format"`
+	MaxBookmarkID uint32           `json:"maxBookmarkId"`
+	RecentFolder  uint32           `json:"recentFolder,omitempty"`
+	Bookmarks     []BookmarkRecord `json:"bookmarks"`
+}
+
+// BookmarkStore owns bookmarks.json. Bookmarks used to live inside
+// settings.json; keeping them in their own validated file gives the sync
+// client a stable schema (numeric IDs, Lagrange fields, maxBookmarkId)
+// without risking the rest of the settings on a sync import.
+type BookmarkStore struct {
+	path    string
+	mutex   sync.Mutex
+	corrupt bool
+}
+
+const bookmarkFileFormat = 1
+
+// NewBookmarkStore opens (or creates) bookmarks.json in configDir. On first
+// run the bookmarks in settings.json are migrated across and removed from
+// settings so there is a single source of truth.
+func NewBookmarkStore(configDir string, settingsManager *SettingsManager) (*BookmarkStore, error) {
+	if err := os.MkdirAll(configDir, 0700); err != nil {
+		return nil, fmt.Errorf("failed to create config directory: %v", err)
+	}
+	store := &BookmarkStore{path: filepath.Join(configDir, "bookmarks.json")}
+	if _, err := os.Stat(store.path); err == nil {
+		// Validate the existing file; a corrupt store is moved aside and
+		// replaced with an empty one rather than bricking the app.
+		if _, err := store.loadLocked(); err != nil {
+			backupCorruptFile(store.path)
+			if err := store.saveLocked(bookmarksFile{Format: bookmarkFileFormat, Bookmarks: []BookmarkRecord{}}); err != nil {
+				return nil, err
+			}
+			store.corrupt = true
+		}
+		return store, nil
+	}
+	initial := bookmarksFile{Format: bookmarkFileFormat, Bookmarks: []BookmarkRecord{}}
+	// Migrate the old bookmarks array out of settings.json.
+	if settingsManager != nil {
+		if settings, err := settingsManager.LoadSettings(); err == nil && len(settings.Bookmarks) > 0 {
+			var maxID uint32
+			now := time.Now().Unix()
+			for i, bm := range settings.Bookmarks {
+				created := now
+				if t, err := time.Parse(time.RFC3339, bm.DateAdded); err == nil {
+					created = t.Unix()
+				}
+				maxID++
+				initial.Bookmarks = append(initial.Bookmarks, BookmarkRecord{
+					ID:      maxID,
+					URL:     bm.URL,
+					Title:   bm.Title,
+					Created: created,
+					Order:   int32(i + 1),
+					Source:  bookmarkSourceLocal,
+				})
+			}
+			initial.MaxBookmarkID = maxID
+			// Only clear the settings copy after bookmarks.json is safely written.
+			if err := store.saveLocked(initial); err != nil {
+				return nil, err
+			}
+			settings.Bookmarks = []Bookmark{}
+			if err := settingsManager.SaveSettings(settings); err != nil {
+				logError("bookmark migration: failed to clear settings bookmarks: %v", err)
+			}
+			return store, nil
+		}
+	}
+	if err := store.saveLocked(initial); err != nil {
+		return nil, err
+	}
+	return store, nil
+}
+
+func (s *BookmarkStore) loadLocked() (bookmarksFile, error) {
+	var bf bookmarksFile
+	data, err := os.ReadFile(s.path)
+	if err != nil {
+		return bf, err
+	}
+	if err := json.Unmarshal(data, &bf); err != nil {
+		return bf, fmt.Errorf("failed to parse bookmarks file: %v", err)
+	}
+	if bf.Format != bookmarkFileFormat {
+		return bf, fmt.Errorf("unsupported bookmarks format %d", bf.Format)
+	}
+	if bf.Bookmarks == nil {
+		bf.Bookmarks = []BookmarkRecord{}
+	}
+	return bf, nil
+}
+
+func (s *BookmarkStore) saveLocked(bf bookmarksFile) error {
+	bf.Format = bookmarkFileFormat
+	if bf.Bookmarks == nil {
+		bf.Bookmarks = []BookmarkRecord{}
+	}
+	data, err := json.MarshalIndent(bf, "", "  ")
+	if err != nil {
+		return fmt.Errorf("failed to marshal bookmarks: %v", err)
+	}
+	if err := writeFileAtomic(s.path, data, 0600); err != nil {
+		return fmt.Errorf("failed to write bookmarks file: %v", err)
+	}
+	return nil
+}
+
+// wireBookmarks converts stored records to the simple shape the frontend
+// uses. Folder records (no URL) are omitted until folders get their own UI.
+func wireBookmarks(records []BookmarkRecord) []Bookmark {
+	out := []Bookmark{}
+	for _, rec := range records {
+		if rec.URL == "" {
+			continue
+		}
+		date := ""
+		if rec.Created > 0 {
+			date = time.Unix(rec.Created, 0).UTC().Format(time.RFC3339)
+		}
+		out = append(out, Bookmark{Title: rec.Title, URL: rec.URL, DateAdded: date})
+	}
+	return out
+}
+
+// List returns all bookmarks in the frontend's display shape.
+func (s *BookmarkStore) List() ([]Bookmark, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	bf, err := s.loadLocked()
+	if err != nil {
+		return nil, err
+	}
+	return wireBookmarks(bf.Bookmarks), nil
+}
+
+// Add stores a new local bookmark, unless the URL already exists.
+func (s *BookmarkStore) Add(title, rawURL string) ([]Bookmark, error) {
+	if rawURL == "" {
+		return nil, fmt.Errorf("URL is required")
+	}
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	bf, err := s.loadLocked()
+	if err != nil {
+		return nil, err
+	}
+	for _, rec := range bf.Bookmarks {
+		if rec.URL == rawURL {
+			return nil, fmt.Errorf("bookmark already exists for URL: %s", rawURL)
+		}
+	}
+	nextID := bf.MaxBookmarkID + 1
+	for _, rec := range bf.Bookmarks {
+		if rec.ID >= nextID {
+			nextID = rec.ID + 1
+		}
+	}
+	var maxOrder int32
+	for _, rec := range bf.Bookmarks {
+		if rec.Parent == 0 && rec.Order > maxOrder {
+			maxOrder = rec.Order
+		}
+	}
+	bf.Bookmarks = append(bf.Bookmarks, BookmarkRecord{
+		ID:      nextID,
+		URL:     rawURL,
+		Title:   title,
+		Created: time.Now().Unix(),
+		Order:   maxOrder + 1,
+		Source:  bookmarkSourceLocal,
+	})
+	bf.MaxBookmarkID = nextID
+	if err := s.saveLocked(bf); err != nil {
+		return nil, err
+	}
+	return wireBookmarks(bf.Bookmarks), nil
+}
+
+// RemoveByURL deletes every bookmark (local or synced) with the URL.
+func (s *BookmarkStore) RemoveByURL(rawURL string) ([]Bookmark, error) {
+	if rawURL == "" {
+		return nil, fmt.Errorf("URL parameter is required")
+	}
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	bf, err := s.loadLocked()
+	if err != nil {
+		return nil, err
+	}
+	kept := make([]BookmarkRecord, 0, len(bf.Bookmarks))
+	for _, rec := range bf.Bookmarks {
+		if rec.URL == rawURL {
+			continue
+		}
+		kept = append(kept, rec)
+	}
+	bf.Bookmarks = kept
+	if err := s.saveLocked(bf); err != nil {
+		return nil, err
+	}
+	return wireBookmarks(bf.Bookmarks), nil
+}
+
+// ReplaceSynced replaces all records originating from the sync server with
+// remote, preserving local bookmarks. If a local bookmark has the same URL as
+// a remote one the remote record wins (no duplicate is created). maxID and
+// recentFolder come from the sync archive metadata; maxID only ever grows so
+// a new local bookmark can never reuse a synced ID.
+func (s *BookmarkStore) ReplaceSynced(remote []BookmarkRecord, maxID uint32, recentFolder uint32) ([]Bookmark, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	bf, err := s.loadLocked()
+	if err != nil {
+		return nil, err
+	}
+	remoteURLs := make(map[string]bool, len(remote))
+	for _, rec := range remote {
+		if rec.URL != "" {
+			remoteURLs[rec.URL] = true
+		}
+	}
+	local := make([]BookmarkRecord, 0)
+	for _, rec := range bf.Bookmarks {
+		if rec.Source == bookmarkSourceSync {
+			continue
+		}
+		if rec.URL != "" && remoteURLs[rec.URL] {
+			continue // adopted from the server instead of duplicated
+		}
+		local = append(local, rec)
+	}
+	merged := make([]BookmarkRecord, 0, len(remote)+len(local))
+	usedIDs := make(map[uint32]bool, len(remote)+len(local))
+	nextID := bf.MaxBookmarkID
+	if maxID > nextID {
+		nextID = maxID
+	}
+	for _, rec := range remote {
+		rec.Source = bookmarkSourceSync
+		merged = append(merged, rec)
+		if rec.ID > 0 {
+			usedIDs[rec.ID] = true
+		}
+		if rec.ID > nextID {
+			nextID = rec.ID
+		}
+	}
+	// Local bookmarks keep their IDs unless a remote record now uses the same
+	// ID (the two stores were numbered independently); collisions are given a
+	// fresh ID above everything seen so far. IDs stay unique across the file.
+	for i := range local {
+		if local[i].Source == "" {
+			local[i].Source = bookmarkSourceLocal
+		}
+		if local[i].ID == 0 || usedIDs[local[i].ID] {
+			nextID++
+			local[i].ID = nextID
+		}
+		if local[i].ID > nextID {
+			nextID = local[i].ID
+		}
+		usedIDs[local[i].ID] = true
+		merged = append(merged, local[i])
+	}
+	sort.SliceStable(merged, func(i, j int) bool {
+		if merged[i].Parent != merged[j].Parent {
+			return merged[i].Parent < merged[j].Parent
+		}
+		return merged[i].Order < merged[j].Order
+	})
+	bf.Bookmarks = merged
+	if nextID > bf.MaxBookmarkID {
+		bf.MaxBookmarkID = nextID
+	}
+	if recentFolder > 0 {
+		bf.RecentFolder = recentFolder
+	}
+	if err := s.saveLocked(bf); err != nil {
+		return nil, err
+	}
+	return wireBookmarks(bf.Bookmarks), nil
+}
