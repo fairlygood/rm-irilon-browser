@@ -3,12 +3,12 @@
 #   ./run-pc.sh [appload-run arguments]   e.g. ./run-pc.sh --size pro --screenshot shot.png
 #
 # Uses the locally built appload-run + Qt tree if present (~/renix-install, ~/qt6root);
-# on a shared bot desktop it also picks up that display's env file when it exists.
+# set BOT_DESKTOP_ENV to an env file to source display settings from it.
 set -e
 cd "$(dirname "$0")"
 
-BD_ENV="${BOT_DESKTOP_ENV:-$HOME/.hermes/profiles/remarkable-developer/bot-desktop/env}"
-if [ -f "$BD_ENV" ]; then
+BD_ENV="${BOT_DESKTOP_ENV:-}"
+if [ -n "$BD_ENV" ] && [ -f "$BD_ENV" ]; then
     set -a; . "$BD_ENV"; set +a
 fi
 

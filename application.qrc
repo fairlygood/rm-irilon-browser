@@ -39,7 +39,6 @@
         <file>ui/home.svg</file>
         <file>ui/arrow-left.svg</file>
         <file>ui/arrow-right.svg</file>
-        <file>ui/go.svg</file>
         <file>ui/show-bookmarks.svg</file>
         <file>ui/trash.svg</file>
         <file>ui/edit.svg</file>
@@ -48,6 +47,5 @@
         <file>ui/rss.svg</file>
         <file>fonts/MapleMono-Regular.ttf</file>
         <file>fonts/MapleMono-Bold.ttf</file>
-        <file>fonts/MapleMono-Italic.ttf</file>
     </qresource>
 </RCC>
