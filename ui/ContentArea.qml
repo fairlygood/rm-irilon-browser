@@ -31,6 +31,7 @@ Rectangle {
     signal syncNowRequested()
     signal editBookmarkRequested(var bookmark)
     signal trustSyncServer()
+    signal addFolderRequested()
 
     function unloading() {
     }
@@ -111,6 +112,9 @@ Rectangle {
         if (settingsPage) {
             settingsPage.updateSyncStatus(status)
         }
+        if (bookmarksPage) {
+            bookmarksPage.updateSyncStatus(status)
+        }
     }
 
     // Settings page (shown when showSettingsPage is true)
@@ -162,6 +166,12 @@ Rectangle {
         onBackClicked: browserWindow.showBookmarksPage = false
         onEditBookmarkRequested: (bookmark) => {
             contentArea.editBookmarkRequested(bookmark)
+        }
+        onAddFolderRequested: {
+            contentArea.addFolderRequested()
+        }
+        onSyncNow: {
+            contentArea.syncNowRequested()
         }
         onOpenBookmark: (url) => {
             // An http(s) bookmark still needs a configured proxy; if it is

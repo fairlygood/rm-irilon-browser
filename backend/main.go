@@ -38,11 +38,12 @@ const (
 	GEMINI_RESPONSE       = 101
 
 	// Bookmark message types
-	BOOKMARK_ADD      = 201
-	BOOKMARK_REMOVE   = 202
-	BOOKMARK_LIST     = 203
-	BOOKMARK_UPDATE   = 204 // edit title / move to another folder
-	BOOKMARK_RESPONSE = 301
+	BOOKMARK_ADD        = 201
+	BOOKMARK_REMOVE     = 202
+	BOOKMARK_LIST       = 203
+	BOOKMARK_UPDATE     = 204 // edit title / move to another folder
+	BOOKMARK_ADD_FOLDER = 205 // create a new folder
+	BOOKMARK_RESPONSE   = 301
 
 	// Input message types
 	INPUT_REQUEST  = 401 // Backend requests input from frontend
@@ -1199,6 +1200,8 @@ func (b *GeminiBackend) HandleMessage(replier *BackendReplier, message Message) 
 		b.handleListBookmarks(replier)
 	case BOOKMARK_UPDATE:
 		b.handleUpdateBookmark(replier, message.Content)
+	case BOOKMARK_ADD_FOLDER:
+		b.handleAddFolderBookmark(replier, message.Content)
 	case CERTIFICATE_LIST:
 		b.handleListCertificates(replier)
 	case CERTIFICATE_GENERATE:
@@ -1328,6 +1331,31 @@ func (b *GeminiBackend) handleUpdateBookmark(replier *BackendReplier, content st
 		return
 	}
 	bookmarks, err := b.bookmarkStore.Update(req.ID, req.Title, req.Parent)
+	if err != nil {
+		b.sendBookmarkResponse(replier, BookmarkResponse{
+			Success: false,
+			Error:   err.Error(),
+		})
+		return
+	}
+	b.sendBookmarkResponse(replier, BookmarkResponse{Success: true, Bookmarks: bookmarks})
+}
+
+// handleAddFolderBookmark creates a new folder (optionally inside another
+// folder) and replies with the updated bookmark list.
+func (b *GeminiBackend) handleAddFolderBookmark(replier *BackendReplier, content string) {
+	var req struct {
+		Title  string `json:"title"`
+		Parent uint32 `json:"parent"`
+	}
+	if err := json.Unmarshal([]byte(content), &req); err != nil {
+		b.sendBookmarkResponse(replier, BookmarkResponse{
+			Success: false,
+			Error:   fmt.Sprintf("Failed to parse folder request: %v", err),
+		})
+		return
+	}
+	bookmarks, err := b.bookmarkStore.AddFolder(req.Title, req.Parent)
 	if err != nil {
 		b.sendBookmarkResponse(replier, BookmarkResponse{
 			Success: false,

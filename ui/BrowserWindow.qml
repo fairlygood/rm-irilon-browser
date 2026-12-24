@@ -146,6 +146,7 @@ Rectangle {
     signal syncNowRequested()
     signal editBookmarkRequested(var bookmark)
     signal trustSyncServer()
+    signal addFolderRequested()
 
     function unloading() {
     }
@@ -281,6 +282,9 @@ Rectangle {
             }
             onEditBookmarkRequested: (bookmark) => {
                 browserWindow.editBookmarkRequested(bookmark)
+            }
+            onAddFolderRequested: {
+                browserWindow.addFolderRequested()
             }
             onCertificateListRequested: {
                 listCertificatesRequested()

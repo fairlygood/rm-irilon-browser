@@ -12,11 +12,24 @@ Rectangle {
     property var expandedFolders: ({})
     property int totalSites: 0
     property int totalFolders: 0
+    property var syncStatus: ({})
 
     // Signals
     signal backClicked()
     signal editBookmarkRequested(var bookmark)
     signal openBookmark(string url)
+    signal addFolderRequested()
+    signal syncNow()
+
+    function updateSyncStatus(status) {
+        syncStatus = status || ({})
+    }
+
+    function syncConfigured() {
+        var st = syncStatus || ({})
+        return st.serverValid === true && st.identityValid === true &&
+               st.server !== undefined && st.server.length > 0
+    }
 
     function unloading() {
     }
@@ -191,6 +204,53 @@ Rectangle {
                     font.pixelSize: Math.round(12 * scaleFactor)
                     color: "#555555"
                     Layout.alignment: Qt.AlignVCenter
+                }
+
+                Button {
+                    id: addFolderButton
+                    Layout.preferredWidth: 36 * scaleFactor
+                    Layout.preferredHeight: 36 * scaleFactor
+                    Layout.alignment: Qt.AlignVCenter
+                    padding: 8 * scaleFactor
+                    background: Rectangle {
+                        color: "#ffffff"
+                        border.color: "#000000"
+                        border.width: 2
+                    }
+                    onClicked: bookmarksPage.addFolderRequested()
+                    contentItem: Image {
+                        anchors.centerIn: parent
+                        width: 16 * scaleFactor
+                        height: 16 * scaleFactor
+                        source: "qrc:/ui/folder-plus.svg"
+                        fillMode: Image.PreserveAspectFit
+                        opacity: 0.75
+                    }
+                }
+
+                Button {
+                    id: syncButton
+                    enabled: bookmarksPage.syncConfigured() &&
+                             !(bookmarksPage.syncStatus && bookmarksPage.syncStatus.syncing === true)
+                    opacity: enabled ? 1.0 : 0.35
+                    Layout.preferredWidth: 36 * scaleFactor
+                    Layout.preferredHeight: 36 * scaleFactor
+                    Layout.alignment: Qt.AlignVCenter
+                    padding: 8 * scaleFactor
+                    background: Rectangle {
+                        color: "#ffffff"
+                        border.color: "#000000"
+                        border.width: 2
+                    }
+                    onClicked: bookmarksPage.syncNow()
+                    contentItem: Image {
+                        anchors.centerIn: parent
+                        width: 16 * scaleFactor
+                        height: 16 * scaleFactor
+                        source: "qrc:/ui/sync.svg"
+                        fillMode: Image.PreserveAspectFit
+                        opacity: 0.75
+                    }
                 }
             }
         }

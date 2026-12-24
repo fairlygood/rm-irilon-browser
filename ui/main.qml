@@ -481,6 +481,9 @@ Rectangle {
         onEditBookmarkRequested: (bookmark) => {
             bookmarkEditDialog.openFor(bookmark, mainWindow.bookmarks)
         }
+        onAddFolderRequested: {
+            addFolderDialog.openFor(mainWindow.bookmarks)
+        }
 
         Component.onCompleted: {
         }
@@ -708,6 +711,17 @@ Rectangle {
         }
         onDeleteRequested: (payload) => {
             endpoint.sendMessage(202, JSON.stringify(payload)) // BOOKMARK_REMOVE by id
+        }
+    }
+
+    // New folder dialog
+    AddFolderDialog {
+        id: addFolderDialog
+        scaleFactor: parent.scaleFactor
+        visible: false
+
+        onCreateRequested: (payload) => {
+            endpoint.sendMessage(205, JSON.stringify(payload)) // BOOKMARK_ADD_FOLDER
         }
     }
 

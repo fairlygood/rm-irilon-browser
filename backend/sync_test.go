@@ -872,6 +872,9 @@ func TestTwoWayUploadsLocalAddEditAndDelete(t *testing.T) {
 	if _, err := bm.RemoveByID(11); err != nil {
 		t.Fatalf("remove: %v", err)
 	}
+	if _, err := bm.AddFolder("New Folder", 12); err != nil {
+		t.Fatalf("add folder: %v", err)
+	}
 	if _, err := syncer.Sync(); err != nil {
 		t.Fatalf("two-way sync: %v", err)
 	}
@@ -899,6 +902,15 @@ func TestTwoWayUploadsLocalAddEditAndDelete(t *testing.T) {
 	}
 	if _, ok := byURL["gemini://b.example/"]; ok {
 		t.Errorf("deleted bookmark still on server")
+	}
+	folderFound := false
+	for _, r := range uploaded.Bookmarks {
+		if r.Title == "New Folder" && r.URL == "" && r.Parent == 12 {
+			folderFound = true
+		}
+	}
+	if !folderFound {
+		t.Errorf("new folder not uploaded: %+v", uploaded.Bookmarks)
 	}
 	// Other native entries from the remote archive must be preserved byte for byte.
 	if string(uploaded.Entries["books.ini"]) != string(initialEntries(t, initial)["books.ini"]) {
@@ -1193,5 +1205,73 @@ func TestSyncRequiresExplicitTrust(t *testing.T) {
 	stored, _ := kh.Get("sync " + server.ln.Addr().String())
 	if stored != server.fp {
 		t.Errorf("pinned fingerprint = %q, want %q", stored, server.fp)
+	}
+}
+
+func TestBookmarkStoreAddFolder(t *testing.T) {
+	setupHome(t)
+	sm, err := NewSettingsManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm, err := NewCertificateManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bm, err := NewBookmarkStore(cm.certDir, sm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := bm.AddFolder("  My Folder  ", 0)
+	if err != nil {
+		t.Fatalf("add folder: %v", err)
+	}
+	var folderID uint32
+	for _, b := range list {
+		if b.Title == "My Folder" && b.IsFolder {
+			folderID = b.ID
+		}
+	}
+	if folderID == 0 {
+		t.Fatalf("folder not in list: %+v", list)
+	}
+	if _, err := bm.AddFolder("Nested", folderID); err != nil {
+		t.Fatalf("nested folder: %v", err)
+	}
+	if _, err := bm.AddFolder("  ", 0); err == nil {
+		t.Errorf("empty folder name accepted")
+	}
+	if _, err := bm.AddFolder("Bad parent", 9999); err == nil {
+		t.Errorf("missing parent accepted")
+	}
+	// Cannot create inside a URL bookmark.
+	urlList, err := bm.Add("Site", "gemini://site.example/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var urlID uint32
+	for _, b := range urlList {
+		if b.URL == "gemini://site.example/" {
+			urlID = b.ID
+		}
+	}
+	if _, err := bm.AddFolder("Inside bookmark", urlID); err == nil {
+		t.Errorf("folder inside URL bookmark accepted")
+	}
+	recs, _, _, modified, err := bm.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if modified == 0 {
+		t.Errorf("local modified time not set")
+	}
+	nested := 0
+	for _, r := range recs {
+		if r.Title == "Nested" && r.Parent == folderID && r.URL == "" {
+			nested++
+		}
+	}
+	if nested != 1 {
+		t.Errorf("nested folder not stored correctly: %+v", recs)
 	}
 }

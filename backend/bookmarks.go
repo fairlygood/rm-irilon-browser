@@ -317,6 +317,62 @@ func (s *BookmarkStore) RemoveByURL(rawURL string) ([]Bookmark, error) {
 	return wireBookmarks(bf.Bookmarks), nil
 }
 
+// AddFolder creates a new folder (empty URL record) at top level or inside an
+// existing folder, with a fresh ID and order at the end of its siblings.
+func (s *BookmarkStore) AddFolder(title string, parentID uint32) ([]Bookmark, error) {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return nil, fmt.Errorf("folder name cannot be empty")
+	}
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	bf, err := s.loadLocked()
+	if err != nil {
+		return nil, err
+	}
+	if parentID != 0 {
+		found := false
+		for _, rec := range bf.Bookmarks {
+			if rec.ID == parentID {
+				if rec.URL != "" {
+					return nil, fmt.Errorf("destination is not a folder")
+				}
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, fmt.Errorf("destination folder not found")
+		}
+	}
+	nextID := bf.MaxBookmarkID + 1
+	var maxOrder int32
+	for _, rec := range bf.Bookmarks {
+		if rec.ID >= nextID {
+			nextID = rec.ID + 1
+		}
+		if rec.Parent == parentID && rec.Order > maxOrder {
+			maxOrder = rec.Order
+		}
+	}
+	bf.Bookmarks = append(bf.Bookmarks, BookmarkRecord{
+		ID:      nextID,
+		Title:   title,
+		Created: time.Now().Unix(),
+		Parent:  parentID,
+		Order:   maxOrder + 1,
+		Source:  bookmarkSourceLocal,
+	})
+	if nextID > bf.MaxBookmarkID {
+		bf.MaxBookmarkID = nextID
+	}
+	bf.Modified = time.Now().Unix()
+	if err := s.saveLocked(bf); err != nil {
+		return nil, err
+	}
+	return wireBookmarks(bf.Bookmarks), nil
+}
+
 // Update changes a record's title and/or parent folder (0 = top level). The
 // target must be an existing folder and cannot be the record itself or one of
 // its descendants (cycle safeguard). Moving appends the record to the end of
