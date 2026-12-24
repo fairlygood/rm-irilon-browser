@@ -214,6 +214,64 @@ func (fm *FeedManager) visitedTimes() map[string]int64 {
 	return times
 }
 
+// PendingReads returns the local read marks not yet folded into the synced
+// visited.txt, with each entry's posted time for headings/tinylog URLs.
+func (fm *FeedManager) PendingReads() []pendingRead {
+	fm.mu.Lock()
+	defer fm.mu.Unlock()
+	cf := fm.loadCacheLocked()
+	if len(cf.ReadURLs) == 0 {
+		return nil
+	}
+	posted := map[string]int64{}
+	for _, cache := range cf.Feeds {
+		if cache == nil {
+			continue
+		}
+		for _, e := range cache.Entries {
+			if e.Posted > posted[e.URL] {
+				posted[e.URL] = e.Posted
+			}
+		}
+	}
+	out := make([]pendingRead, 0, len(cf.ReadURLs))
+	for _, u := range cf.ReadURLs {
+		out = append(out, pendingRead{URL: u, Posted: posted[u]})
+	}
+	return out
+}
+
+// AcknowledgePendingReads removes only the marks that were successfully synced;
+// reads recorded while the sync was running stay pending for the next sync.
+func (fm *FeedManager) AcknowledgePendingReads(applied []pendingRead) {
+	if len(applied) == 0 {
+		return
+	}
+	done := make(map[string]bool, len(applied))
+	for _, p := range applied {
+		done[p.URL] = true
+	}
+	fm.mu.Lock()
+	defer fm.mu.Unlock()
+	cf := fm.loadCacheLocked()
+	if len(cf.ReadURLs) == 0 {
+		return
+	}
+	kept := make([]string, 0, len(cf.ReadURLs))
+	for _, u := range cf.ReadURLs {
+		if !done[u] {
+			kept = append(kept, u)
+		}
+	}
+	if len(kept) == len(cf.ReadURLs) {
+		return
+	}
+	cf.ReadURLs = kept
+	if err := fm.saveCacheLocked(cf); err != nil {
+		logError("feeds cache: %v", err)
+	}
+}
+
 func readSetOf(cf *feedsCacheFile) map[string]bool {
 	set := make(map[string]bool, len(cf.ReadURLs))
 	for _, u := range cf.ReadURLs {

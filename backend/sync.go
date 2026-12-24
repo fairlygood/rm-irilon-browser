@@ -83,6 +83,7 @@ type SyncManager struct {
 	bookmarkStore   *BookmarkStore
 	certManager     *CertificateManager
 	knownHosts      *KnownHosts
+	feeds           *FeedManager
 	mu              sync.Mutex
 	logMu           sync.Mutex
 	pendingMu       sync.Mutex
@@ -1149,11 +1150,12 @@ func copySyncEntries(in map[string][]byte) map[string][]byte {
 	return out
 }
 
-// syncOnce performs a two-way sync of bookmarks: download the remote archive,
-// three-way merge bookmarks (base/local/remote), upload the merged archive when
-// it differs from the remote, and apply the result locally. Other native files
-// (books, visited, identities, trusted, snippets, sitespec) are preserved
-// verbatim from the remote archive; identities are also imported locally.
+// syncOnce performs a two-way sync of bookmarks and feed read state: download
+// the remote archive, three-way merge bookmarks (base/local/remote), fold
+// pending local feed reads into visited.txt, upload the merged archive when it
+// differs from the remote, and apply the result locally. Other native files
+// (books, identities, trusted, snippets, sitespec) are preserved verbatim from
+// the remote archive; identities are also imported locally.
 func (sm *SyncManager) syncOnce() error {
 	settings, err := sm.settingsManager.LoadSettings()
 	if err != nil {
@@ -1254,13 +1256,28 @@ func (sm *SyncManager) syncOnce() error {
 		if remote.MaxBookmarkID > maxID {
 			maxID = remote.MaxBookmarkID
 		}
-		merged, mergedMax, mergedModified, changed, err := mergeBookmarks(
+		merged, mergedMax, mergedModified, bookmarksChanged, err := mergeBookmarks(
 			baseRecords, localRecords, remote.Bookmarks, maxID, localModified, remoteModified)
 		if err != nil {
 			return err
 		}
-		sm.logf("merge: base=%d local=%d remote=%d -> %d bookmarks (changed=%v, local_modified=%d remote_modified=%d)",
-			len(baseRecords), len(localRecords), len(remote.Bookmarks), len(merged), changed, localModified, remoteModified)
+		var pendingReads []pendingRead
+		if sm.feeds != nil {
+			pendingReads = sm.feeds.PendingReads()
+		}
+		visited := parseVisitedTxt(remote.Entries["visited.txt"])
+		visitedChanged := false
+		var visitedModified int64
+		if len(pendingReads) > 0 {
+			now := time.Now().Unix()
+			if applyPendingReads(visited, pendingReads, now) {
+				visitedChanged = true
+				visitedModified = now
+			}
+		}
+		changed := bookmarksChanged || visitedChanged
+		sm.logf("merge: base=%d local=%d remote=%d -> %d bookmarks (changed=%v, local_modified=%d remote_modified=%d, visited_pending=%d visited_changed=%v)",
+			len(baseRecords), len(localRecords), len(remote.Bookmarks), len(merged), bookmarksChanged, localModified, remoteModified, len(pendingReads), visitedChanged)
 
 		finalArchive := remote
 		finalGen := remoteGen
@@ -1274,9 +1291,14 @@ func (sm *SyncManager) syncOnce() error {
 			if recent == 0 {
 				recent = localRecent
 			}
-			entries["bookmarks.ini"] = serializeBookmarksINI(merged, recent)
+			if bookmarksChanged {
+				entries["bookmarks.ini"] = serializeBookmarksINI(merged, recent)
+			}
+			if visitedChanged {
+				entries["visited.txt"] = serializeVisitedTxt(visited)
+			}
 			newGen := remoteGen + 1
-			entries["sync.ini"] = serializeSyncINI(entries, newGen, mergedMax, mergedModified)
+			entries["sync.ini"] = serializeSyncINI(entries, newGen, mergedMax, mergedModified, visitedModified)
 			plain, err := buildSyncArchiveZip(entries)
 			if err != nil {
 				return fmt.Errorf("failed to build sync archive: %v", err)
@@ -1338,7 +1360,10 @@ func (sm *SyncManager) syncOnce() error {
 				return err
 			}
 		}
-		sm.logf("done: generation %d, bookmarks=%d identities=%d", finalGen, len(merged), imported)
+		if sm.feeds != nil && len(pendingReads) > 0 {
+			sm.feeds.AcknowledgePendingReads(pendingReads)
+		}
+		sm.logf("done: generation %d, bookmarks=%d identities=%d, visited_reads=%d", finalGen, len(merged), imported, len(pendingReads))
 		return nil
 	}
 	return fmt.Errorf("sync upload kept conflicting with another client (stale); try again")

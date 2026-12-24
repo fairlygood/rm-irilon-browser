@@ -2934,6 +2934,7 @@ func main() {
 		bypassedURLs:       make(map[string]bool),
 	}
 	backend.feeds = NewFeedManager(backend, bookmarkStore, certificateManager.certDir)
+	syncManager.feeds = backend.feeds
 
 	app, err := NewAppLoad(socketPath, backend)
 	if err != nil {

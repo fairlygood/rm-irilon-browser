@@ -1468,3 +1468,91 @@ func TestExtractFeedEntrySections(t *testing.T) {
 		t.Errorf("tinylog section = %q", tsec)
 	}
 }
+
+func TestSyncUploadsVisitedReadState(t *testing.T) {
+	configDir, _, bm, _, _, syncer, id, server := setupSyncTest(t)
+	feeds := NewFeedManager(nil, bm, configDir)
+	syncer.feeds = feeds
+
+	fragmentURL := "gemini://feed.example/log.gmi#2025-03-01"
+	regularURL := "gemini://feed.example/post1.gmi"
+	cf := feedsCacheFile{
+		Version:  1,
+		ReadURLs: []string{regularURL, fragmentURL},
+		Feeds: map[string]*feedCache{
+			"1": {
+				URL:   "gemini://feed.example/log.gmi",
+				Title: "Log",
+				Type:  "tinylog",
+				Entries: []feedEntry{
+					{URL: fragmentURL, Title: "First", Posted: 1800000100, IsTinylog: true},
+				},
+			},
+		},
+	}
+	feeds.mu.Lock()
+	if err := feeds.saveCacheLocked(cf); err != nil {
+		feeds.mu.Unlock()
+		t.Fatal(err)
+	}
+	feeds.mu.Unlock()
+
+	initialVisited := "1700000000 0000 gemini://old.example/\n"
+	initial := makeSyncArchive(t, 2, map[string][]byte{"visited.txt": []byte(initialVisited)})
+	server.setArchive(1, encryptSyncDataForTest(t, initial, id.seed))
+	if _, err := syncer.Sync(); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	uploaded := decodeServerArchive(t, server, id)
+	marks := parseVisitedTxt(uploaded.Entries["visited.txt"])
+	if _, ok := marks["gemini://old.example/"]; !ok {
+		t.Errorf("existing visited entry lost: %+v", marks)
+	}
+	reg, ok := marks[regularURL]
+	if !ok || reg.Flags&visitedReadFlags != visitedReadFlags || reg.When <= 0 {
+		t.Errorf("regular read mark = %+v (exists %v)", reg, ok)
+	}
+	fragBase := "gemini://feed.example/log.gmi"
+	frag, ok := marks[fragBase]
+	if !ok || frag.Flags&visitedReadFlags != visitedReadFlags || frag.When != 1800000100 {
+		t.Errorf("fragment read mark = %+v (exists %v)", frag, ok)
+	}
+	if syncModifiedTimes(uploaded.Entries)["visited"] == "" {
+		t.Errorf("sync.ini visited modified time missing")
+	}
+	if got := feeds.PendingReads(); len(got) != 0 {
+		t.Errorf("pending reads not cleared after sync: %+v", got)
+	}
+	archived, err := os.ReadFile(filepath.Join(configDir, "sync", "archive", "visited.txt"))
+	if err != nil || !strings.Contains(string(archived), regularURL) {
+		t.Errorf("archived visited.txt missing uploaded marks: %v %q", err, archived)
+	}
+
+	// A remote visited change (another device read/unread) flows down on pull.
+	nextGen := server.currentGen() + 1
+	remoteVisited := "1700000000 0000 gemini://old.example/\n1700000010 0000 gemini://desktop.example/\n"
+	nextEntries := map[string][]byte{}
+	for k, v := range uploaded.Entries {
+		if k == "sync.ini" {
+			continue
+		}
+		nextEntries[k] = v
+	}
+	nextEntries["visited.txt"] = []byte(remoteVisited)
+	nextPlain := makeSyncArchiveGeneration(t, 2, nextGen, nextEntries)
+	server.setArchive(nextGen, encryptSyncDataForTest(t, nextPlain, id.seed))
+	uploadsBefore := server.uploadCount()
+	if _, err := syncer.Sync(); err != nil {
+		t.Fatalf("pull sync: %v", err)
+	}
+	if server.uploadCount() != uploadsBefore {
+		t.Errorf("pull-only sync uploaded unexpectedly")
+	}
+	archived, _ = os.ReadFile(filepath.Join(configDir, "sync", "archive", "visited.txt"))
+	if z := string(archived); !strings.Contains(z, "gemini://desktop.example/") || strings.Contains(z, regularURL) {
+		t.Errorf("remote visited change not applied: %q", z)
+	}
+	if times := feeds.visitedTimes(); times["gemini://desktop.example/"] != 1700000010 {
+		t.Errorf("visitedTimes = %+v", times)
+	}
+}

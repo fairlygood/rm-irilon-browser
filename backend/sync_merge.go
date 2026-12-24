@@ -393,9 +393,12 @@ func syncModifiedBookmarks(entries map[string][]byte) int64 {
 
 // serializeSyncINI updates the metadata for a new uploaded generation while
 // keeping the other per-type modified timestamps.
-func serializeSyncINI(entries map[string][]byte, generation uint64, maxBookmarkID uint32, mergedModified int64) []byte {
+func serializeSyncINI(entries map[string][]byte, generation uint64, maxBookmarkID uint32, mergedModified int64, visitedModified ...int64) []byte {
 	modified := syncModifiedTimes(entries)
 	modified["bookmarks"] = strconv.FormatInt(mergedModified, 10)
+	if len(visitedModified) > 0 && visitedModified[0] > 0 {
+		modified["visited"] = strconv.FormatInt(visitedModified[0], 10)
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "format = %d\ngeneration = %d\nmaxbookmarkid = %d\n\n[modified]\n",
 		syncSupportedFormat, generation, maxBookmarkID)

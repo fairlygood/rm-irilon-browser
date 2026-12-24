@@ -863,7 +863,7 @@ Rectangle {
                         }
 
                         Text {
-                            text: "Syncs bookmarks and identities with a Lagrange sync server. Bookmark changes and deletions on this tablet are uploaded; other server data is stored unchanged."
+                            text: "Syncs bookmarks, identities and feed read state with a Lagrange sync server. Bookmark changes and deletions on this tablet are uploaded, along with feed entries you have read."
                             font.family: "Maple Mono"
                             font.pixelSize: Math.round(12 * scaleFactor)
                             color: "#555555"
