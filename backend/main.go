@@ -100,6 +100,8 @@ const (
 	FEED_ENTRIES_RESPONSE = 914 // Backend sends entries
 	FEEDS_REFRESH         = 915 // Frontend asks to refresh all subscriptions
 	FEED_MARK_READ        = 916 // Frontend marks an entry / feed read
+	FEED_ENTRY_GET        = 917 // Frontend opens one entry in the in-feed reader
+	FEED_ENTRY_RESPONSE   = 918 // Backend sends entry gemtext and base URL
 
 	// Inline image message types
 	INLINE_IMAGE_REQUEST  = 150 // Frontend requests inline image fetch
@@ -1269,6 +1271,8 @@ func (b *GeminiBackend) HandleMessage(replier *BackendReplier, message Message) 
 		b.handleFeedEntriesGet(replier, message.Content)
 	case FEED_MARK_READ:
 		b.handleFeedMarkRead(replier, message.Content)
+	case FEED_ENTRY_GET:
+		go b.handleFeedEntryGet(replier, message.Content)
 	}
 }
 

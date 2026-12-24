@@ -1,6 +1,7 @@
 import QtQuick 2.15
 import QtQuick.Controls 2.15
 import QtQuick.Layouts 1.15
+import xofm.libs.epaper 1.0 // xochitl's e-ink refresh-mode helper (stubbed on PC)
 
 Rectangle {
     id: feedsPage
@@ -14,14 +15,31 @@ Rectangle {
     property int selectedFeedId: 0
     property string selectedFeedTitle: ""
     property string entriesError: ""
+    property real globalPadding: 60
+    property int globalTextSize: 18
+    // In-feed reader state (entry opened inside the Feeds page)
+    property bool viewingEntry: false
+    property string entryUrl: ""
+    property string entryTitle: ""
+    property string entryContent: ""
+    property string entryBaseUrl: ""
+    property string entryError: ""
+    property bool entryLoading: false
 
     signal backClicked()
     signal feedsRequested()
     signal refreshRequested()
     signal entriesRequested(int id)
-    signal entryOpened(string url)
+    signal entryRequested(int feedId, string url)
+    signal entryLinkActivated(string url)
     signal markReadRequested(int feedId, string url)
     signal markAllReadRequested(int feedId)
+
+    onVisibleChanged: {
+        if (visible && selectedFeedId !== 0 && !viewingEntry) {
+            entriesRequested(selectedFeedId)
+        }
+    }
 
     function updateFeeds(response) {
         if (!response) return
@@ -53,6 +71,14 @@ Rectangle {
     }
 
     function goBack() {
+        if (viewingEntry) {
+            viewingEntry = false
+            entryContent = ""
+            entryError = ""
+            entryLoading = false
+            entriesRequested(selectedFeedId)
+            return
+        }
         if (selectedFeedId !== 0) {
             selectedFeedId = 0
             entries = []
@@ -61,6 +87,69 @@ Rectangle {
         } else {
             backClicked()
         }
+    }
+
+    function scrollEntryToTop() {
+        Qt.callLater(function() {
+            entryFlick.contentY = 0
+            entryFlick.returnToBounds()
+        })
+    }
+
+    function updateEntry(response) {
+        if (!response || response.id !== selectedFeedId || !viewingEntry) return
+        if (response.url && response.url !== entryUrl) return
+        entryLoading = false
+        if (response.success) {
+            entryError = ""
+            entryContent = response.content || ""
+            entryBaseUrl = response.baseUrl || entryUrl
+            if (response.title) entryTitle = response.title
+            scrollEntryToTop()
+        } else {
+            entryContent = ""
+            entryError = response.error || "Couldn't open this entry."
+        }
+    }
+
+    function resolveEntryUrl(url) {
+        if (!url) return url
+        if (url.indexOf("//") === 0) {
+            var pm = entryBaseUrl.match(/^([a-zA-Z]+):\/\//)
+            return (pm ? pm[1] : "gemini") + ":" + url
+        }
+        if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(url)) return url
+        var base = entryBaseUrl.split(/[?#]/)[0]
+        if (url.charAt(0) === "/") {
+            var pe = base.indexOf("://")
+            if (pe > 0) {
+                var de = base.indexOf("/", pe + 3)
+                return (de > 0 ? base.substring(0, de) : base) + url
+            }
+            return base + url
+        }
+        var slash = base.lastIndexOf("/")
+        if (slash > 8 && !base.endsWith("/")) base = base.substring(0, slash + 1)
+        if (!base.endsWith("/")) base += "/"
+        return base + url
+    }
+
+    function handleEntryLink(url) {
+        if (!url) return
+        var resolved = resolveEntryUrl(url)
+        entryLinkActivated(resolved)
+    }
+
+    function retryEntry() {
+        if (!entryUrl) return
+        entryContent = ""
+        entryError = ""
+        entryLoading = true
+        entryRequested(selectedFeedId, entryUrl)
+    }
+
+    function openEntryInBrowser() {
+        if (entryUrl) entryLinkActivated(entryUrl)
     }
 
     function typeLabel(type) {
@@ -82,9 +171,21 @@ Rectangle {
     }
 
     function openEntry(entry) {
-        markReadRequested(selectedFeedId, entry.url)
-        var target = entry.url.split("#")[0]
-        entryOpened(target)
+        var url = entry.url || ""
+        if (url.indexOf("gemini://") !== 0) {
+            // Non-Gemini entry: mark read and open it in the browser instead.
+            markReadRequested(selectedFeedId, url)
+            entryLinkActivated(url)
+            return
+        }
+        entryUrl = url
+        entryTitle = entry.title || ""
+        entryContent = ""
+        entryBaseUrl = ""
+        entryError = ""
+        entryLoading = true
+        viewingEntry = true
+        entryRequested(selectedFeedId, url)
     }
 
     ColumnLayout {
@@ -128,14 +229,16 @@ Rectangle {
                 Text {
                     Layout.fillWidth: true
                     elide: Text.ElideRight
-                    text: feedsPage.selectedFeedId !== 0 ? feedsPage.selectedFeedTitle : "Feeds"
+                    text: feedsPage.viewingEntry
+                          ? feedsPage.entryTitle
+                          : (feedsPage.selectedFeedId !== 0 ? feedsPage.selectedFeedTitle : "Feeds")
                     font.family: "Maple Mono"
                     font.pixelSize: Math.round(16 * scaleFactor)
                     color: "#000000"
                 }
 
                 Text {
-                    visible: feedsPage.selectedFeedId === 0
+                    visible: feedsPage.selectedFeedId === 0 && !feedsPage.viewingEntry
                     text: feedsPage.totalUnread > 0
                           ? (feedsPage.totalUnread + " unread")
                           : (feedsPage.feeds.length + (feedsPage.feeds.length === 1 ? " feed" : " feeds"))
@@ -146,7 +249,7 @@ Rectangle {
                 }
 
                 Button {
-                    visible: feedsPage.selectedFeedId !== 0
+                    visible: feedsPage.selectedFeedId !== 0 && !feedsPage.viewingEntry
                     text: "Mark all read"
                     font.family: "Maple Mono"
                     font.pixelSize: Math.round(12 * scaleFactor)
@@ -163,6 +266,7 @@ Rectangle {
                 }
 
                 Button {
+                    visible: !feedsPage.viewingEntry
                     Layout.preferredWidth: 36 * scaleFactor
                     Layout.preferredHeight: 36 * scaleFactor
                     Layout.alignment: Qt.AlignVCenter
@@ -185,8 +289,9 @@ Rectangle {
             }
         }
 
-        // Content
+        // Content (feed list / entries)
         ScrollView {
+            visible: !feedsPage.viewingEntry
             Layout.fillWidth: true
             Layout.fillHeight: true
             clip: true
@@ -344,6 +449,116 @@ Rectangle {
                                 color: "#555555"
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // In-feed entry reader: the entry renders inside the Feeds page; links
+        // open in the browser and Back returns here.
+        Item {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            visible: feedsPage.viewingEntry
+
+            ScreenModeItem {
+                anchors.fill: parent
+                anchors.leftMargin: feedsPage.globalPadding * feedsPage.scaleFactor
+                anchors.rightMargin: feedsPage.globalPadding * feedsPage.scaleFactor
+                anchors.topMargin: feedsPage.globalPadding
+                anchors.bottomMargin: feedsPage.globalPadding
+                mode: (entryFlick.moving || entryFlick.flicking)
+                      ? ScreenModeItem.Animation
+                      : ScreenModeItem.Content
+
+                Flickable {
+                    id: entryFlick
+                    anchors.fill: parent
+                    visible: !feedsPage.entryLoading && feedsPage.entryError === "" && feedsPage.entryContent !== ""
+                    clip: true
+                    interactive: true
+                    flickableDirection: Flickable.VerticalFlick
+                    boundsBehavior: Flickable.StopAtBounds
+                    flickDeceleration: 2500
+                    maximumFlickVelocity: 2500
+                    contentWidth: width
+                    contentHeight: entryRenderer.height
+
+                    ContentRenderer {
+                        id: entryRenderer
+                        width: entryFlick.width
+                        content: feedsPage.entryContent
+                        plainText: false
+                        scaleFactor: feedsPage.scaleFactor
+                        textSize: feedsPage.globalTextSize
+                        padding: 0
+                        onUrlClicked: (url, element) => feedsPage.handleEntryLink(url)
+                    }
+                }
+            }
+
+            Text {
+                anchors.centerIn: parent
+                visible: feedsPage.entryLoading
+                text: "Loading…"
+                font.family: "Maple Mono"
+                font.pixelSize: Math.round(14 * feedsPage.scaleFactor)
+                color: "#555555"
+            }
+
+            Column {
+                visible: !feedsPage.entryLoading && feedsPage.entryError !== ""
+                anchors.centerIn: parent
+                width: parent.width - 80 * feedsPage.scaleFactor
+                spacing: 16 * feedsPage.scaleFactor
+
+                Text {
+                    width: parent.width
+                    horizontalAlignment: Text.AlignHCenter
+                    text: feedsPage.entryError
+                    font.family: "Maple Mono"
+                    font.pixelSize: Math.round(13 * feedsPage.scaleFactor)
+                    color: "#000000"
+                    wrapMode: Text.WordWrap
+                    lineHeight: 1.3
+                }
+
+                Row {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    spacing: 12 * feedsPage.scaleFactor
+
+                    Button {
+                        text: "Retry"
+                        font.family: "Maple Mono"
+                        font.pixelSize: Math.round(13 * feedsPage.scaleFactor)
+                        padding: 10 * feedsPage.scaleFactor
+                        leftPadding: 18 * feedsPage.scaleFactor
+                        rightPadding: 18 * feedsPage.scaleFactor
+                        implicitHeight: 36 * feedsPage.scaleFactor
+                        background: Rectangle {
+                            color: "#ffffff"
+                            border.color: "#000000"
+                            border.width: 2
+                            radius: 4 * feedsPage.scaleFactor
+                        }
+                        onClicked: feedsPage.retryEntry()
+                    }
+
+                    Button {
+                        text: "Open in browser"
+                        font.family: "Maple Mono"
+                        font.pixelSize: Math.round(13 * feedsPage.scaleFactor)
+                        padding: 10 * feedsPage.scaleFactor
+                        leftPadding: 18 * feedsPage.scaleFactor
+                        rightPadding: 18 * feedsPage.scaleFactor
+                        implicitHeight: 36 * feedsPage.scaleFactor
+                        background: Rectangle {
+                            color: "#ffffff"
+                            border.color: "#000000"
+                            border.width: 2
+                            radius: 4 * feedsPage.scaleFactor
+                        }
+                        onClicked: feedsPage.openEntryInBrowser()
                     }
                 }
             }

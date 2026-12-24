@@ -24,6 +24,9 @@ Rectangle {
     property var bookmarks: []
     property var history: []
     property int historyIndex: -1
+    // When a page is opened from a feed entry, remember the history slot so
+    // Back returns to the Feeds page instead of the previous browser page.
+    property var feedReturn: null
     // URL of the page currently displayed (updated only when a page actually
     // loads); used to restore the URL bar after a failed navigation.
     property string lastShownUrl: ""
@@ -202,6 +205,27 @@ Rectangle {
         endpoint.sendMessage(1, url) // GEMINI_REQUEST
     }
 
+    // Navigate to a link opened from the Feeds page (entry content or a
+    // non-Gemini entry). Back from this page returns to the Feeds page.
+    function navigateFromFeed(url, feedId) {
+        if (!url) return
+        navigate(url, "new")
+        feedReturn = {"slot": historyIndex, "feedId": feedId}
+    }
+
+    // Browser Back: if the current slot was opened from a feed entry, reveal
+    // the Feeds page again; otherwise walk browser history.
+    function goBack() {
+        if (feedReturn && historyIndex >= 0 && historyIndex === feedReturn.slot &&
+            historyIndex < history.length) {
+            feedReturn = null
+            showFeedsPage = true
+            browserWindow.showFeedsPage = true
+            return
+        }
+        navigate("", "back")
+    }
+
     // Settle a failed or interrupted navigation: restore the URL bar and
     // history position to the last successfully displayed page.
     function rollbackNavigation() {
@@ -216,6 +240,9 @@ Rectangle {
             // The entry pushed by this navigation is the last one: drop it.
             if (historyIndex === history.length - 1 && historyIndex === nav.slot) {
                 history.pop()
+            }
+            if (feedReturn && feedReturn.slot === nav.slot) {
+                feedReturn = null
             }
             historyIndex = history.length > 0 ? history.length - 1 : -1
         } else if (nav.kind === "traverse") {
@@ -257,6 +284,13 @@ Rectangle {
             var drop = history.length - maxEntries
             history = history.slice(drop)
             historyIndex = Math.max(-1, historyIndex - drop)
+            if (feedReturn) {
+                if (feedReturn.slot >= drop) {
+                    feedReturn.slot -= drop
+                } else {
+                    feedReturn = null
+                }
+            }
         }
         currentUrl = finalUrl
         lastShownUrl = finalUrl
@@ -452,6 +486,9 @@ Rectangle {
                 } else if (type === 914) {  // FEED_ENTRIES_RESPONSE
                     var entriesResp = JSON.parse(contents)
                     browserWindow.updateFeedEntries(entriesResp)
+                } else if (type === 918) {  // FEED_ENTRY_RESPONSE
+                    var entryResp = JSON.parse(contents)
+                    browserWindow.updateFeedEntry(entryResp)
                 } else if (type === 610) {  // CERTIFICATE_EXPIRED
                     var response = JSON.parse(contents)
                     var expiredPage = (response && response.url) || lastShownUrl || ""
@@ -485,7 +522,7 @@ Rectangle {
         isBookmarked: parent.isBookmarked
         bookmarks: parent.bookmarks
         showSettingsPage: false
-        canGoBack: mainWindow.historyIndex > 0
+        canGoBack: mainWindow.historyIndex > 0 || (mainWindow.feedReturn !== null && mainWindow.historyIndex === mainWindow.feedReturn.slot)
         canGoForward: mainWindow.historyIndex < mainWindow.history.length - 1
 
         onSyncStatusRequested: {
@@ -520,6 +557,12 @@ Rectangle {
         onFeedEntriesRequested: (feedId) => {
             endpoint.sendMessage(913, JSON.stringify({"id": feedId})) // FEED_ENTRIES_GET
         }
+        onFeedEntryRequested: (feedId, url) => {
+            endpoint.sendMessage(917, JSON.stringify({"id": feedId, "url": url})) // FEED_ENTRY_GET
+        }
+        onFeedLinkRequested: (url, feedId) => {
+            mainWindow.navigateFromFeed(url, feedId)
+        }
         onFeedMarkReadRequested: (payload) => {
             endpoint.sendMessage(916, JSON.stringify(payload)) // FEED_MARK_READ
         }
@@ -545,7 +588,7 @@ Rectangle {
         }
 
         onNavigateBack: {
-            mainWindow.navigate("", "back")
+            mainWindow.goBack()
         }
 
         onNavigateForward: {

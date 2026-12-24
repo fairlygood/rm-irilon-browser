@@ -1391,7 +1391,12 @@ func TestFeedRefreshAgainstGeminiServer(t *testing.T) {
 				defer c.Close()
 				buf := make([]byte, 512)
 				_ = c.SetDeadline(time.Now().Add(2 * time.Second))
-				_, _ = c.Read(buf)
+				n, _ := c.Read(buf)
+				req := string(buf[:n])
+				if strings.Contains(req, "post1.gmi") {
+					_, _ = c.Write([]byte("20 text/gemini\r\n# Post One\r\n\r\nEntry body with a line of text.\r\n"))
+					return
+				}
 				_, _ = c.Write([]byte("20 text/gemini\r\n# Feed\r\n\r\n=> post1.gmi 2026-01-02 First\r\n=> post2.gmi 2026-01-03 Second\r\n"))
 			}(conn)
 		}
@@ -1425,12 +1430,41 @@ func TestFeedRefreshAgainstGeminiServer(t *testing.T) {
 	if len(entries.Entries) != 2 || !entries.Entries[0].Unread {
 		t.Fatalf("entries: %+v", entries)
 	}
-	fm.MarkRead(list.Feeds[0].ID, "gemini://"+ln.Addr().String()+"/post1.gmi", false)
+	entryURL := "gemini://" + ln.Addr().String() + "/post1.gmi"
+	er := fm.FetchEntryContent(list.Feeds[0].ID, entryURL)
+	if !er.Success || !strings.Contains(er.Content, "Entry body") || er.BaseURL != entryURL {
+		t.Fatalf("entry content: %+v", er)
+	}
+	if got := fm.List().TotalUnread; got != 1 {
+		t.Errorf("unread after opening entry = %d, want 1", got)
+	}
+	fm.MarkRead(list.Feeds[0].ID, entryURL, false)
 	if got := fm.List().TotalUnread; got != 1 {
 		t.Errorf("unread after marking one read = %d, want 1", got)
 	}
 	fm.MarkRead(list.Feeds[0].ID, "", true)
 	if got := fm.List().TotalUnread; got != 0 {
 		t.Errorf("unread after mark all read = %d, want 0", got)
+	}
+}
+
+func TestExtractFeedEntrySections(t *testing.T) {
+	headings := "# Feed\n\n## 2025-01-01 First\nBody one\n=> other.gmi Link\n### Sub\nMore\n## 2025-01-02 Second\nBody two\n"
+	sec, err := extractHeadingSection([]byte(headings), "2025-01-01 First", "gemini://example/page.gmi")
+	if err != nil {
+		t.Fatalf("heading extract: %v", err)
+	}
+	if !strings.Contains(sec, "## 2025-01-01 First") || !strings.Contains(sec, "=> gemini://example/other.gmi Link") ||
+		!strings.Contains(sec, "### Sub") || strings.Contains(sec, "Second") {
+		t.Errorf("heading section = %q", sec)
+	}
+	tinylog := "# Log\n\n## 2025-03-01\nHello\n=> /x.gmi link\n\n## 2025-03-02\nSecond\n"
+	tsec, err := extractTinylogSection([]byte(tinylog), "2025-03-01", "gemini://log.example/log.gmi")
+	if err != nil {
+		t.Fatalf("tinylog extract: %v", err)
+	}
+	if !strings.Contains(tsec, "Hello") || !strings.Contains(tsec, "=> gemini://log.example/x.gmi link") ||
+		strings.Contains(tsec, "Second") {
+		t.Errorf("tinylog section = %q", tsec)
 	}
 }

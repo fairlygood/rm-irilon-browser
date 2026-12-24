@@ -159,6 +159,8 @@ Rectangle {
     signal feedsListRequested()
     signal feedsRefreshRequested()
     signal feedEntriesRequested(int feedId)
+    signal feedEntryRequested(int feedId, string url)
+    signal feedLinkRequested(string url, int feedId)
     signal feedMarkReadRequested(var payload)
 
     function unloading() {
@@ -201,6 +203,10 @@ Rectangle {
 
     function updateFeedEntries(response) {
         contentArea.updateFeedEntries(response)
+    }
+
+    function updateFeedEntry(response) {
+        contentArea.updateFeedEntry(response)
     }
 
     function updateSyncStatus(status) {
@@ -319,6 +325,12 @@ Rectangle {
             }
             onFeedEntriesRequested: (feedId) => {
                 browserWindow.feedEntriesRequested(feedId)
+            }
+            onFeedEntryRequested: (feedId, url) => {
+                browserWindow.feedEntryRequested(feedId, url)
+            }
+            onFeedLinkRequested: (url, feedId) => {
+                browserWindow.feedLinkRequested(url, feedId)
             }
             onFeedMarkReadRequested: (payload) => {
                 browserWindow.feedMarkReadRequested(payload)

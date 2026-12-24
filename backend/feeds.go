@@ -32,15 +32,19 @@ type feedEntry struct {
 	Discovered int64  `json:"discovered,omitempty"`
 	IsHeading  bool   `json:"isHeading,omitempty"`
 	IsTinylog  bool   `json:"isTinylog,omitempty"`
+	Content    string `json:"content,omitempty"` // cached Gemini entry body
+	BaseURL    string `json:"baseUrl,omitempty"` // final URL the body came from
 }
 
 type feedCache struct {
-	URL       string      `json:"url"`
-	Title     string      `json:"title,omitempty"`
-	Type      string      `json:"type"`
-	Entries   []feedEntry `json:"entries,omitempty"`
-	FetchedAt string      `json:"fetchedAt,omitempty"`
-	LastError string      `json:"lastError,omitempty"`
+	URL        string      `json:"url"`
+	Title      string      `json:"title,omitempty"`
+	Type       string      `json:"type"`
+	Entries    []feedEntry `json:"entries,omitempty"`
+	FetchedAt  string      `json:"fetchedAt,omitempty"`
+	LastError  string      `json:"lastError,omitempty"`
+	SourceURL  string      `json:"sourceUrl,omitempty"`  // feed page final URL (headings/tinylog)
+	SourceText string      `json:"sourceText,omitempty"` // feed page body (headings/tinylog)
 }
 
 type feedsCacheFile struct {
@@ -93,6 +97,16 @@ type FeedEntriesResponse struct {
 	Type    string          `json:"type,omitempty"`
 	Entries []FeedEntryWire `json:"entries"`
 	Error   string          `json:"error,omitempty"`
+}
+
+type FeedEntryResponse struct {
+	Success bool   `json:"success"`
+	ID      uint32 `json:"id"`
+	URL     string `json:"url,omitempty"`
+	Title   string `json:"title,omitempty"`
+	Content string `json:"content,omitempty"`
+	BaseURL string `json:"baseUrl,omitempty"`
+	Error   string `json:"error,omitempty"`
 }
 
 type FeedManager struct {
@@ -330,10 +344,12 @@ func (fm *FeedManager) Refresh() {
 	fm.mu.Unlock()
 
 	type result struct {
-		sub     feedSubscription
-		typeSet string
-		entries []feedEntry
-		err     error
+		sub        feedSubscription
+		typeSet    string
+		entries    []feedEntry
+		sourceURL  string
+		sourceText string
+		err        error
 	}
 	results := make(chan result, len(subs))
 	sem := make(chan struct{}, 4)
@@ -345,17 +361,14 @@ func (fm *FeedManager) Refresh() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			res := result{sub: sub, typeSet: sub.Type}
-			entries, err := fm.fetchAndParse(sub, old[strconv.FormatUint(uint64(sub.ID), 10)])
+			entries, typeSet, sourceURL, sourceText, err := fm.fetchAndParse(sub, old[strconv.FormatUint(uint64(sub.ID), 10)])
 			if err != nil {
 				res.err = err
 			} else {
 				res.entries = entries
-			}
-			if res.typeSet == "autodetect" {
-				res.typeSet = "gemini"
-				if len(entries) > 0 && allTinylog(entries) {
-					res.typeSet = "tinylog"
-				}
+				res.typeSet = typeSet
+				res.sourceURL = sourceURL
+				res.sourceText = sourceText
 			}
 			results <- res
 		}(sub)
@@ -382,6 +395,8 @@ func (fm *FeedManager) Refresh() {
 			cache.Type = res.typeSet
 			cache.LastError = ""
 			cache.FetchedAt = now
+			cache.SourceURL = res.sourceURL
+			cache.SourceText = res.sourceText
 		}
 		fresh[key] = cache
 	}
@@ -391,44 +406,38 @@ func (fm *FeedManager) Refresh() {
 	}
 }
 
-func allTinylog(entries []feedEntry) bool {
-	for _, e := range entries {
-		if !e.IsTinylog {
-			return false
-		}
-	}
-	return len(entries) > 0
-}
-
-func (fm *FeedManager) fetchAndParse(sub feedSubscription, old *feedCache) ([]feedEntry, error) {
+func (fm *FeedManager) fetchAndParse(sub feedSubscription, old *feedCache) (entries []feedEntry, typeSet, sourceURL, sourceText string, err error) {
 	finalURL, meta, body, err := fm.backend.fetchGeminiRaw(sub.URL)
 	if err != nil {
-		return nil, err
+		return nil, sub.Type, "", "", err
 	}
 	if !strings.HasPrefix(meta, "text/gemini") && !strings.HasPrefix(meta, "text/plain") {
-		return nil, fmt.Errorf("unexpected content type: %s", meta)
+		return nil, sub.Type, "", "", fmt.Errorf("unexpected content type: %s", meta)
 	}
-	var parsed []feedEntry
 	typ := sub.Type
-	if typ == "autodetect" {
-		typ = "tinylog"
+	var parsed []feedEntry
+	switch typ {
+	case "autodetect":
 		parsed = parseTinylogFeed(finalURL, body, old)
-		if len(parsed) == 0 {
+		if len(parsed) > 0 {
+			typ = "tinylog"
+		} else {
 			typ = "gemini"
 			parsed = parseGeminiFeed(finalURL, body, sub.IgnoreWeb, old)
 		}
-	}
-	switch typ {
 	case "tinylog":
-		if parsed == nil {
-			parsed = parseTinylogFeed(finalURL, body, old)
-		}
+		parsed = parseTinylogFeed(finalURL, body, old)
 	case "headings":
 		parsed = parseHeadingsFeed(finalURL, body, old)
 	default:
+		typ = "gemini"
 		parsed = parseGeminiFeed(finalURL, body, sub.IgnoreWeb, old)
 	}
-	return mergeFeedEntries(parsed, old), nil
+	if typ == "headings" || typ == "tinylog" {
+		sourceURL = finalURL
+		sourceText = string(body)
+	}
+	return mergeFeedEntries(parsed, old), typ, sourceURL, sourceText, nil
 }
 
 func mergeFeedEntries(parsed []feedEntry, old *feedCache) []feedEntry {
@@ -446,6 +455,8 @@ func mergeFeedEntries(parsed []feedEntry, old *feedCache) []feedEntry {
 				parsed[i].Posted = prev.Posted
 			}
 			parsed[i].Discovered = prev.Discovered
+			parsed[i].Content = prev.Content
+			parsed[i].BaseURL = prev.BaseURL
 		} else {
 			if parsed[i].Posted == 0 {
 				parsed[i].Posted = now
@@ -741,6 +752,254 @@ func (b *GeminiBackend) fetchGeminiRaw(rawURL string) (finalURL, meta string, bo
 	return "", "", nil, fmt.Errorf("too many redirects")
 }
 
+// ---- entry reading (Lagrange-style in-feed reader) ---------------------------
+
+var gemtextLinkLine = regexp.MustCompile(`^(\s*)=>\s*(\S+)(.*)$`)
+
+func resolveGemtextLinks(section, baseURL string) string {
+	base, err := url.Parse(baseURL)
+	if err != nil {
+		return section
+	}
+	lines := strings.Split(section, "\n")
+	isPre := false
+	for i, raw := range lines {
+		t := strings.TrimSpace(raw)
+		if strings.HasPrefix(t, "```") {
+			isPre = !isPre
+			continue
+		}
+		if isPre {
+			continue
+		}
+		m := gemtextLinkLine.FindStringSubmatch(strings.TrimRight(raw, " \t"))
+		if m == nil {
+			continue
+		}
+		target := m[2]
+		if strings.HasPrefix(strings.ToLower(target), "local:") {
+			continue
+		}
+		ref, err := url.Parse(target)
+		if err != nil {
+			continue
+		}
+		lines[i] = m[1] + "=> " + base.ResolveReference(ref).String() + m[3]
+	}
+	return strings.Join(lines, "\n")
+}
+
+func headingLevel(line string) int {
+	lvl := 0
+	for lvl < len(line) && line[lvl] == '#' {
+		lvl++
+	}
+	return lvl
+}
+
+func extractHeadingSection(body []byte, title, feedURL string) (string, error) {
+	lines := strings.Split(strings.ReplaceAll(string(body), "\r\n", "\n"), "\n")
+	isPre := false
+	start := -1
+	startLevel := 0
+	for i, raw := range lines {
+		t := strings.TrimSpace(raw)
+		if strings.HasPrefix(t, "```") {
+			isPre = !isPre
+			continue
+		}
+		if isPre || !strings.HasPrefix(raw, "#") {
+			continue
+		}
+		lvl := headingLevel(raw)
+		if start < 0 {
+			if trimFeedTitle(strings.TrimLeft(raw, "#")) == title {
+				start = i
+				startLevel = lvl
+			}
+			continue
+		}
+		if lvl <= startLevel {
+			return resolveGemtextLinks(strings.Join(lines[start:i], "\n"), feedURL), nil
+		}
+	}
+	if start >= 0 {
+		return resolveGemtextLinks(strings.Join(lines[start:], "\n"), feedURL), nil
+	}
+	return "", fmt.Errorf("entry not found in the feed; refresh the feed")
+}
+
+func extractTinylogSection(body []byte, heading, feedURL string) (string, error) {
+	lines := strings.Split(strings.ReplaceAll(string(body), "\r\n", "\n"), "\n")
+	isPre := false
+	start := -1
+	for i, raw := range lines {
+		t := strings.TrimSpace(raw)
+		if strings.HasPrefix(t, "```") {
+			isPre = !isPre
+			continue
+		}
+		if isPre || !strings.HasPrefix(t, "##") || strings.HasPrefix(t, "###") {
+			continue
+		}
+		h := strings.TrimSpace(strings.TrimPrefix(t, "##"))
+		if start < 0 {
+			if h == heading {
+				start = i
+			}
+			continue
+		}
+		return resolveGemtextLinks(strings.Join(lines[start:i], "\n"), feedURL), nil
+	}
+	if start >= 0 {
+		return resolveGemtextLinks(strings.Join(lines[start:], "\n"), feedURL), nil
+	}
+	return "", fmt.Errorf("entry not found in the feed; refresh the feed")
+}
+
+func entryFragment(entryURL string) string {
+	if u, err := url.Parse(entryURL); err == nil {
+		return u.Fragment
+	}
+	return ""
+}
+
+// FetchEntryContent returns the gemtext to read for one entry inside the
+// Feeds page and marks the entry read. Headings and tinylog entries come from
+// the feed page's stored source text; Gemini feed entries fetch their own URL
+// and cache the body for later reads.
+func (fm *FeedManager) FetchEntryContent(feedID uint32, entryURL string) FeedEntryResponse {
+	resp := FeedEntryResponse{ID: feedID, URL: entryURL}
+	var sub *feedSubscription
+	for _, s := range fm.subscriptions() {
+		if s.ID == feedID {
+			cp := s
+			sub = &cp
+			break
+		}
+	}
+	if sub == nil {
+		resp.Error = "subscription not found"
+		return resp
+	}
+	key := strconv.FormatUint(uint64(feedID), 10)
+	fm.mu.Lock()
+	cf := fm.loadCacheLocked()
+	cache := cf.Feeds[key]
+	var entry feedEntry
+	found := false
+	sourceURL, sourceText, feedURL := "", "", sub.URL
+	if cache != nil {
+		feedURL = cache.URL
+		sourceURL = cache.SourceURL
+		sourceText = cache.SourceText
+		for _, e := range cache.Entries {
+			if e.URL == entryURL {
+				entry = e
+				found = true
+				break
+			}
+		}
+	}
+	fm.mu.Unlock()
+	if cache == nil || !found {
+		resp.Error = "entry not found; refresh the feed"
+		return resp
+	}
+	resp.Title = entry.Title
+	var content, baseURL string
+	var err error
+	if entry.IsHeading || entry.IsTinylog {
+		base := sourceURL
+		if base == "" {
+			base = feedURL
+		}
+		if sourceText == "" {
+			finalURL, meta, body, ferr := fm.backend.fetchGeminiRaw(sub.URL)
+			if ferr != nil {
+				resp.Error = friendlyFeedError(ferr)
+				return resp
+			}
+			if !strings.HasPrefix(meta, "text/gemini") && !strings.HasPrefix(meta, "text/plain") {
+				resp.Error = "Not a text/gemini page"
+				return resp
+			}
+			if finalURL != "" {
+				base = finalURL
+			}
+			sourceText = string(body)
+		}
+		if entry.IsTinylog {
+			content, err = extractTinylogSection([]byte(sourceText), entryFragment(entryURL), base)
+		} else {
+			content, err = extractHeadingSection([]byte(sourceText), entry.Title, base)
+		}
+		baseURL = base
+	} else {
+		lower := strings.ToLower(entryURL)
+		if !strings.HasPrefix(lower, "gemini://") {
+			resp.Error = "Open this entry in the browser"
+			return resp
+		}
+		if entry.Content != "" {
+			content = entry.Content
+			baseURL = entry.BaseURL
+			if baseURL == "" {
+				baseURL = entry.URL
+			}
+		} else {
+			finalURL, meta, body, ferr := fm.backend.fetchGeminiRaw(entry.URL)
+			if ferr != nil {
+				resp.Error = friendlyFeedError(ferr)
+				return resp
+			}
+			if !strings.HasPrefix(meta, "text/gemini") && !strings.HasPrefix(meta, "text/plain") {
+				resp.Error = "Not a text/gemini page"
+				return resp
+			}
+			content = string(body)
+			baseURL = finalURL
+			if baseURL == "" {
+				baseURL = entry.URL
+			}
+		}
+	}
+	if err != nil {
+		resp.Error = err.Error()
+		return resp
+	}
+	// Opening an entry marks it read and caches fetched Gemini entry bodies.
+	fm.mu.Lock()
+	cf2 := fm.loadCacheLocked()
+	readSet := readSetOf(&cf2)
+	readSet[entryURL] = true
+	cf2.ReadURLs = cf2.ReadURLs[:0]
+	for u := range readSet {
+		cf2.ReadURLs = append(cf2.ReadURLs, u)
+	}
+	sort.Strings(cf2.ReadURLs)
+	if cache2 := cf2.Feeds[key]; cache2 != nil {
+		for i := range cache2.Entries {
+			if cache2.Entries[i].URL == entryURL {
+				if !entry.IsHeading && !entry.IsTinylog {
+					cache2.Entries[i].Content = content
+					cache2.Entries[i].BaseURL = baseURL
+				}
+				break
+			}
+		}
+	}
+	if serr := fm.saveCacheLocked(cf2); serr != nil {
+		logError("feeds cache: %v", serr)
+	}
+	fm.mu.Unlock()
+	resp.Success = true
+	resp.Content = content
+	resp.BaseURL = baseURL
+	resp.Title = entry.Title
+	return resp
+}
+
 // ---- frontend handlers -------------------------------------------------------
 
 func sendFeedsResponse(replier *BackendReplier, resp FeedListResponse) {
@@ -829,9 +1088,36 @@ func friendlyFeedError(err error) string {
 		return "Feed page too large"
 	case strings.Contains(msg, "redirect"):
 		return "Too many redirects"
+	case strings.Contains(msg, "gemini status 10"), strings.Contains(msg, "gemini status 11"):
+		return "This entry asks for input. Open it in the browser."
 	case strings.Contains(msg, "gemini status"):
 		return "Feed server returned an error"
 	default:
 		return "Feed fetch failed"
 	}
+}
+
+func sendFeedEntryResponse(replier *BackendReplier, resp FeedEntryResponse) {
+	data, err := json.Marshal(resp)
+	if err != nil {
+		return
+	}
+	if err := replier.SendMessage(FEED_ENTRY_RESPONSE, string(data)); err != nil {
+		logError("%v", err)
+	}
+}
+
+func (b *GeminiBackend) handleFeedEntryGet(replier *BackendReplier, content string) {
+	if b.feeds == nil {
+		return
+	}
+	var req struct {
+		ID  uint32 `json:"id"`
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal([]byte(content), &req); err != nil || req.URL == "" {
+		return
+	}
+	resp := b.feeds.FetchEntryContent(req.ID, req.URL)
+	sendFeedEntryResponse(replier, resp)
 }
