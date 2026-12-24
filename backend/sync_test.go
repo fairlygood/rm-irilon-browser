@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
@@ -12,6 +13,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"net/url"
@@ -70,10 +72,15 @@ func quoteINI(v string) string {
 
 func makeSyncArchive(t *testing.T, format int, extra map[string][]byte) []byte {
 	t.Helper()
+	return makeSyncArchiveGeneration(t, format, 1, extra)
+}
+
+func makeSyncArchiveGeneration(t *testing.T, format int, generation uint64, extra map[string][]byte) []byte {
+	t.Helper()
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
 	files := map[string][]byte{
-		"sync.ini":  []byte(fmt.Sprintf("format = %d\ngeneration = 1\nmaxbookmarkid = 5\n\n[modified]\nbookmarks = 1760000000\n", format)),
+		"sync.ini":  []byte(fmt.Sprintf("format = %d\ngeneration = %d\nmaxbookmarkid = 5\n\n[modified]\nbookmarks = 1760000000\n", format, generation)),
 		"books.ini": []byte("[one]\ntitle = \"A Book\"\n"),
 	}
 	for k, v := range extra {
@@ -117,14 +124,16 @@ func encryptSyncDataForTest(t *testing.T, plain, seed []byte) []byte {
 }
 
 type fakeSyncServer struct {
-	ln       net.Listener
-	tlsCert  tls.Certificate
-	mu       sync.Mutex
-	gen      uint64
-	wire     []byte
-	requests int
-	lastFP   string
-	closed   bool
+	ln              net.Listener
+	tlsCert         tls.Certificate
+	mu              sync.Mutex
+	gen             uint64
+	wire            []byte
+	requests        int
+	uploads         int
+	staleNextUpload []byte
+	lastFP          string
+	closed          bool
 }
 
 func newFakeSyncServer(t *testing.T, id testIdentity) *fakeSyncServer {
@@ -164,6 +173,26 @@ func (s *fakeSyncServer) requestCount() int {
 	return s.requests
 }
 
+func (s *fakeSyncServer) uploadCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.uploads
+}
+
+func (s *fakeSyncServer) currentGen() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gen
+}
+
+func (s *fakeSyncServer) currentWire() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := make([]byte, len(s.wire))
+	copy(cp, s.wire)
+	return cp
+}
+
 func (s *fakeSyncServer) serve() {
 	for {
 		conn, err := s.ln.Accept()
@@ -187,14 +216,25 @@ func (s *fakeSyncServer) handle(conn net.Conn) {
 		s.mu.Unlock()
 	}
 	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
-	buf := make([]byte, 1024)
-	n, err := conn.Read(buf)
+	br := bufio.NewReaderSize(conn, 4096)
+	line, err := br.ReadString('\n')
 	if err != nil {
 		return
 	}
-	line := strings.TrimRight(string(buf[:n]), "\r\n")
+	line = strings.TrimRight(line, "\r\n")
 	u, err := url.Parse(line)
-	if err != nil || !strings.HasSuffix(u.Path, "/data") {
+	if err != nil {
+		conn.Write([]byte("59 bad request\r\n"))
+		return
+	}
+	isTitan := strings.EqualFold(u.Scheme, "titan")
+	pathPart := u.Path
+	params := ""
+	if i := strings.IndexByte(pathPart, ';'); i >= 0 {
+		params = pathPart[i:]
+		pathPart = pathPart[:i]
+	}
+	if !strings.HasSuffix(pathPart, "/data") {
 		conn.Write([]byte("51 not found\r\n"))
 		return
 	}
@@ -203,20 +243,64 @@ func (s *fakeSyncServer) handle(conn net.Conn) {
 		conn.Write([]byte("59 bad request\r\n"))
 		return
 	}
-	s.mu.Lock()
-	s.requests++
-	gen := s.gen
-	wire := s.wire
-	s.mu.Unlock()
-	if clientGen == gen {
-		conn.Write([]byte("40 unchanged\r\n"))
+	if !isTitan {
+		s.mu.Lock()
+		s.requests++
+		gen := s.gen
+		wire := s.wire
+		s.mu.Unlock()
+		if clientGen == gen {
+			conn.Write([]byte("40 unchanged\r\n"))
+			return
+		}
+		header := "20 application/lagrange-sync\r\n" + strconv.FormatUint(gen, 10) + "\n"
+		conn.Write([]byte(header))
+		if len(wire) > 0 {
+			conn.Write(wire)
+		}
 		return
 	}
-	header := "20 application/lagrange-sync\r\n" + strconv.FormatUint(gen, 10) + "\n"
-	conn.Write([]byte(header))
-	if len(wire) > 0 {
-		conn.Write(wire)
+	// Titan upload: ;size=N?<baseGen>
+	size := 0
+	sizeFound := false
+	for _, p := range strings.Split(params, ";") {
+		if strings.HasPrefix(p, "size=") {
+			size, err = strconv.Atoi(strings.TrimPrefix(p, "size="))
+			if err == nil {
+				sizeFound = true
+			}
+		}
 	}
+	if !sizeFound || size < 0 {
+		conn.Write([]byte("59 missing size\r\n"))
+		return
+	}
+	body := make([]byte, size)
+	if _, err := io.ReadFull(br, body); err != nil {
+		return
+	}
+	s.mu.Lock()
+	s.uploads++
+	if s.staleNextUpload != nil {
+		// Simulate another client uploading first: advance the server and
+		// reject this upload as stale.
+		s.gen++
+		s.wire = s.staleNextUpload
+		s.staleNextUpload = nil
+		s.mu.Unlock()
+		conn.Write([]byte("40 stale\r\n"))
+		return
+	}
+	if clientGen != s.gen {
+		s.mu.Unlock()
+		conn.Write([]byte("40 stale\r\n"))
+		return
+	}
+	s.gen++
+	s.wire = body
+	newGen := s.gen
+	s.mu.Unlock()
+	conn.Write([]byte("20 text/plain\r\n" + strconv.FormatUint(newGen, 10) + "\n"))
 }
 
 func escapeIdentityINIEntry(id testIdentity, useURLs string) string {
@@ -300,11 +384,16 @@ order = 1
 	if err != nil {
 		t.Fatalf("sync: %v", err)
 	}
-	if status.State.Generation != 1 {
-		t.Errorf("generation = %d, want 1", status.State.Generation)
+	// Local bookmarks were uploaded with the remote ones, so the server has
+	// advanced to generation 2.
+	if status.State.Generation != 2 || server.currentGen() != 2 {
+		t.Errorf("generation = %d (server %d), want 2", status.State.Generation, server.currentGen())
 	}
-	if status.State.BookmarkCount != 2 || status.State.IdentityCount != 1 {
+	if status.State.BookmarkCount < 3 || status.State.IdentityCount != 1 {
 		t.Errorf("counts = %+v", status.State)
+	}
+	if server.uploadCount() != 1 {
+		t.Errorf("uploads = %d, want 1", server.uploadCount())
 	}
 	// Local bookmark preserved, synced ones imported, folder hidden from UI list.
 	list, err := bm.List()
@@ -405,8 +494,9 @@ order = 1
 		t.Errorf("server saw client fingerprint %s, want %s", server.lastFP, id.fp)
 	}
 
-	// Second sync is unchanged: no refetch, no changes.
+	// Second sync is unchanged: one fetch, no upload.
 	before := server.requestCount()
+	uploadsBefore := server.uploadCount()
 	if _, err := syncer.Sync(); err != nil {
 		t.Fatalf("second sync: %v", err)
 	}
@@ -414,13 +504,13 @@ order = 1
 	if after != before+1 {
 		t.Errorf("unchanged sync requests = %d, want 1 more", after-before)
 	}
+	if server.uploadCount() != uploadsBefore {
+		t.Errorf("unchanged sync uploaded unexpectedly")
+	}
 }
 
 func TestSyncReplacesSyncedDeletionsAndKeepsLocal(t *testing.T) {
 	_, _, bm, _, _, syncer, id, server := setupSyncTest(t)
-	if _, err := bm.Add("Local", "gemini://local.example/"); err != nil {
-		t.Fatalf("local add: %v", err)
-	}
 	first := makeSyncArchive(t, 2, map[string][]byte{
 		"bookmarks.ini": []byte("[1]\nurl = \"gemini://a.example/\"\ntitle = \"A\"\ncreated = 1\n\n[2]\nurl = \"gemini://b.example/\"\ntitle = \"B\"\ncreated = 2\n"),
 	})
@@ -428,11 +518,16 @@ func TestSyncReplacesSyncedDeletionsAndKeepsLocal(t *testing.T) {
 	if _, err := syncer.Sync(); err != nil {
 		t.Fatalf("sync 1: %v", err)
 	}
-	// Remote removes A and adds C.
-	second := makeSyncArchive(t, 2, map[string][]byte{
+	// A bookmark created locally after the last sync must survive a remote change.
+	if _, err := bm.Add("Local", "gemini://local.example/"); err != nil {
+		t.Fatalf("local add: %v", err)
+	}
+	// Remote removes A and adds C (a new server generation).
+	nextGen := server.currentGen() + 1
+	second := makeSyncArchiveGeneration(t, 2, nextGen, map[string][]byte{
 		"bookmarks.ini": []byte("[2]\nurl = \"gemini://b.example/\"\ntitle = \"B2\"\ncreated = 2\n\n[3]\nurl = \"gemini://c.example/\"\ntitle = \"C\"\ncreated = 3\n"),
 	})
-	server.setArchive(2, encryptSyncDataForTest(t, second, id.seed))
+	server.setArchive(nextGen, encryptSyncDataForTest(t, second, id.seed))
 	if _, err := syncer.Sync(); err != nil {
 		t.Fatalf("sync 2: %v", err)
 	}
@@ -467,12 +562,18 @@ func TestSyncRefusesBadArchivesAndCertChanges(t *testing.T) {
 	if _, err := syncer.Sync(); err != nil {
 		t.Fatalf("initial sync: %v", err)
 	}
+	stableGen := server.currentGen()
+	st0 := syncer.loadState()
+	if st0.Generation != stableGen {
+		t.Fatalf("state generation %d != server %d", st0.Generation, stableGen)
+	}
 
 	// A newer format must be refused, leaving local data and generation intact.
-	future := makeSyncArchive(t, 3, map[string][]byte{
+	nextGen := stableGen + 1
+	future := makeSyncArchiveGeneration(t, 3, nextGen, map[string][]byte{
 		"bookmarks.ini": []byte("[9]\nurl = \"gemini://future.example/\"\ntitle = \"Future\"\ncreated = 1\n"),
 	})
-	server.setArchive(2, encryptSyncDataForTest(t, future, id.seed))
+	server.setArchive(nextGen, encryptSyncDataForTest(t, future, id.seed))
 	if _, err := syncer.Sync(); err == nil || !strings.Contains(err.Error(), "unsupported sync archive format") {
 		t.Fatalf("future format error = %v", err)
 	}
@@ -486,14 +587,15 @@ func TestSyncRefusesBadArchivesAndCertChanges(t *testing.T) {
 		t.Errorf("local bookmarks lost after refused archive")
 	}
 	st := syncer.loadState()
-	if st.Generation != 1 {
-		t.Errorf("generation advanced after refusal: %d", st.Generation)
+	if st.Generation != stableGen {
+		t.Errorf("generation advanced after refusal: %d (want %d)", st.Generation, stableGen)
 	}
 
 	// A tampered/corrupt encrypted blob is refused.
+	nextGen++
 	bad := encryptSyncDataForTest(t, good, id.seed)
 	bad[len(bad)-1] ^= 0xff
-	server.setArchive(3, bad)
+	server.setArchive(nextGen, bad)
 	if _, err := syncer.Sync(); err == nil || !strings.Contains(err.Error(), "decrypt") {
 		t.Fatalf("tamper error = %v", err)
 	}
@@ -504,7 +606,8 @@ func TestSyncRefusesBadArchivesAndCertChanges(t *testing.T) {
 	zw.Create("sync.ini")
 	zw.Create("../evil.ini")
 	zw.Close()
-	server.setArchive(4, encryptSyncDataForTest(t, buf.Bytes(), id.seed))
+	nextGen++
+	server.setArchive(nextGen, encryptSyncDataForTest(t, buf.Bytes(), id.seed))
 	if _, err := syncer.Sync(); err == nil || !strings.Contains(err.Error(), "unsafe") {
 		t.Fatalf("traversal error = %v", err)
 	}
@@ -518,7 +621,10 @@ func TestSyncRefusesBadArchivesAndCertChanges(t *testing.T) {
 	if err := kh.Trust(pinKey, "different-fingerprint"); err != nil {
 		t.Fatalf("trust: %v", err)
 	}
-	server.setArchive(5, encryptSyncDataForTest(t, good, id.seed))
+	nextGen++
+	server.setArchive(nextGen, encryptSyncDataForTest(t, makeSyncArchiveGeneration(t, 2, nextGen, map[string][]byte{
+		"bookmarks.ini": []byte("[1]\nurl = \"gemini://ok2.example/\"\ntitle = \"OK2\"\ncreated = 1\n"),
+	}), id.seed))
 	if _, err := syncer.Sync(); err == nil || !strings.Contains(err.Error(), "changed") {
 		t.Fatalf("cert change error = %v", err)
 	}
@@ -723,5 +829,233 @@ func TestBookmarkStoreUpdate(t *testing.T) {
 	}
 	if _, err := bm.Update(11, "Folder B", 12); err == nil {
 		t.Errorf("cycle move accepted")
+	}
+}
+
+// decodeServerArchive decrypts and parses whatever the fake server currently stores.
+func decodeServerArchive(t *testing.T, server *fakeSyncServer, id testIdentity) *syncArchive {
+	t.Helper()
+	wire := server.currentWire()
+	plain, err := decryptSyncData(wire, id.seed)
+	if err != nil {
+		t.Fatalf("decrypt server archive: %v", err)
+	}
+	archive, err := parseSyncArchive(plain)
+	if err != nil {
+		t.Fatalf("parse server archive: %v", err)
+	}
+	return archive
+}
+
+func TestTwoWayUploadsLocalAddEditAndDelete(t *testing.T) {
+	_, _, bm, _, _, syncer, id, server := setupSyncTest(t)
+	initial := makeSyncArchive(t, 2, map[string][]byte{
+		"bookmarks.ini": []byte("[10]\nurl = \"gemini://a.example/\"\ntitle = \"A\"\ncreated = 1\n\n[11]\nurl = \"gemini://b.example/\"\ntitle = \"B\"\ncreated = 2\n\n[12]\ntitle = \"Folder\"\ncreated = 3\n"),
+	})
+	server.setArchive(1, encryptSyncDataForTest(t, initial, id.seed))
+	if _, err := syncer.Sync(); err != nil {
+		t.Fatalf("initial sync: %v", err)
+	}
+	uploadsAfterFirst := server.uploadCount()
+
+	// Local changes: add, rename + move into folder, delete.
+	if _, err := bm.Add("New Local", "gemini://new.example/"); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	if _, err := bm.Update(10, "A renamed", 12); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if _, err := bm.RemoveByID(11); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if _, err := syncer.Sync(); err != nil {
+		t.Fatalf("two-way sync: %v", err)
+	}
+	if server.uploadCount() != uploadsAfterFirst+1 {
+		t.Fatalf("uploads = %d, want one more", server.uploadCount())
+	}
+	if syncer.loadState().Generation != server.currentGen() {
+		t.Errorf("state generation %d != server %d", syncer.loadState().Generation, server.currentGen())
+	}
+	uploaded := decodeServerArchive(t, server, id)
+	byID := map[uint32]BookmarkRecord{}
+	byURL := map[string]BookmarkRecord{}
+	for _, r := range uploaded.Bookmarks {
+		byID[r.ID] = r
+		if r.URL != "" {
+			byURL[r.URL] = r
+		}
+	}
+	if _, ok := byURL["gemini://new.example/"]; !ok {
+		t.Errorf("new local bookmark not uploaded: %+v", uploaded.Bookmarks)
+	}
+	a := byURL["gemini://a.example/"]
+	if a.ID != 10 || a.Title != "A renamed" || a.Parent != 12 {
+		t.Errorf("rename/move not uploaded: %+v", a)
+	}
+	if _, ok := byURL["gemini://b.example/"]; ok {
+		t.Errorf("deleted bookmark still on server")
+	}
+	// Other native entries from the remote archive must be preserved byte for byte.
+	if string(uploaded.Entries["books.ini"]) != string(initialEntries(t, initial)["books.ini"]) {
+		t.Errorf("books.ini changed during bookmark sync")
+	}
+	// Local store now matches the uploaded archive; a further sync does nothing.
+	uploadsNow := server.uploadCount()
+	if _, err := syncer.Sync(); err != nil {
+		t.Fatalf("follow-up sync: %v", err)
+	}
+	if server.uploadCount() != uploadsNow {
+		t.Errorf("follow-up sync uploaded unexpectedly")
+	}
+}
+
+func initialEntries(t *testing.T, zipBytes []byte) map[string][]byte {
+	t.Helper()
+	arc, err := parseSyncArchive(zipBytes)
+	if err != nil {
+		t.Fatalf("parse archive: %v", err)
+	}
+	return arc.Entries
+}
+
+func TestTwoWayMergesRemoteAndLocalAndRetriesStaleUpload(t *testing.T) {
+	_, _, bm, _, _, syncer, id, server := setupSyncTest(t)
+	initial := makeSyncArchive(t, 2, map[string][]byte{
+		"bookmarks.ini": []byte("[10]\nurl = \"gemini://a.example/\"\ntitle = \"A\"\ncreated = 1\n"),
+	})
+	server.setArchive(1, encryptSyncDataForTest(t, initial, id.seed))
+	if _, err := syncer.Sync(); err != nil {
+		t.Fatalf("initial sync: %v", err)
+	}
+	baseGen := server.currentGen()
+	baseArchive := decodeServerArchive(t, server, id)
+
+	// Another client uploads a new bookmark while we are offline (generation baseGen+1).
+	remoteGen := baseGen + 1
+	concurrent := make([]BookmarkRecord, len(baseArchive.Bookmarks))
+	copy(concurrent, baseArchive.Bookmarks)
+	concurrent = append(concurrent, BookmarkRecord{ID: 99, URL: "gemini://remote.example/", Title: "From Desktop", Created: 50})
+	entries := map[string][]byte{}
+	for k, v := range baseArchive.Entries {
+		entries[k] = v
+	}
+	entries["bookmarks.ini"] = serializeBookmarksINI(concurrent, baseArchive.RecentFolder)
+	entries["sync.ini"] = serializeSyncINI(entries, remoteGen, 99, 1800000000)
+	concurrentPlain, err := buildSyncArchiveZip(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	concurrentWire, err := encryptSyncArchive(concurrentPlain, id.seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Server currently at baseGen; it will switch to the concurrent upload and
+	// reject ours as stale on the first upload attempt.
+	server.mu.Lock()
+	server.staleNextUpload = concurrentWire
+	server.mu.Unlock()
+
+	// Meanwhile the tablet adds its own bookmark.
+	if _, err := bm.Add("From Tablet", "gemini://tablet.example/"); err != nil {
+		t.Fatal(err)
+	}
+	uploads := server.uploadCount()
+	if _, err := syncer.Sync(); err != nil {
+		t.Fatalf("two-way sync with stale retry: %v", err)
+	}
+	if server.uploadCount() != uploads+2 {
+		t.Errorf("uploads = %d, want 2 (one stale + one success)", server.uploadCount()-uploads)
+	}
+	if server.currentGen() != remoteGen+1 {
+		t.Errorf("server generation = %d, want %d", server.currentGen(), remoteGen+1)
+	}
+	final := decodeServerArchive(t, server, id)
+	urls := map[string]bool{}
+	for _, r := range final.Bookmarks {
+		urls[r.URL] = true
+	}
+	for _, want := range []string{"gemini://a.example/", "gemini://remote.example/", "gemini://tablet.example/"} {
+		if !urls[want] {
+			t.Errorf("missing %s after stale retry: %+v", want, final.Bookmarks)
+		}
+	}
+}
+
+func TestMergeBookmarksUnit(t *testing.T) {
+	base := []BookmarkRecord{
+		{ID: 1, URL: "gemini://one/", Title: "Base title", Created: 10},
+		{ID: 2, URL: "gemini://two/", Title: "Two", Created: 20},
+		{ID: 3, Title: "Folder", Created: 30},
+		{ID: 4, URL: "gemini://four/", Title: "Four", Parent: 3, Created: 40},
+		{ID: 5, URL: "gemini://five/", Title: "Five", Created: 50},
+	}
+	// local renamed 1; deleted 2; added 6; remote renamed 2 to conflict (deleted wins),
+	// deleted folder 3 (orphan 4 goes top-level); local also edits 5 title, remote edits 5 title.
+	local := []BookmarkRecord{
+		{ID: 1, URL: "gemini://one/", Title: "Local title", Created: 10},
+		{ID: 3, Title: "Folder", Created: 30},
+		{ID: 4, URL: "gemini://four/", Title: "Four", Parent: 3, Created: 40},
+		{ID: 5, URL: "gemini://five/", Title: "Five local", Created: 50},
+		{ID: 6, URL: "gemini://six/", Title: "Six", Created: 60},
+	}
+	remote := []BookmarkRecord{
+		{ID: 1, URL: "gemini://one/", Title: "Base title", Created: 10},
+		{ID: 2, URL: "gemini://two/", Title: "Two remote", Created: 20},
+		{ID: 4, URL: "gemini://four/", Title: "Four", Parent: 3, Created: 40},
+		{ID: 5, URL: "gemini://five/", Title: "Five remote", Created: 50},
+	}
+	merged, maxID, _, changed, err := mergeBookmarks(base, local, remote, 6, 200, 100)
+	if err != nil {
+		t.Fatalf("merge: %v", err)
+	}
+	if !changed {
+		t.Errorf("changed = false, expected upload needed")
+	}
+	if maxID < 6 {
+		t.Errorf("maxID = %d", maxID)
+	}
+	byID := map[uint32]BookmarkRecord{}
+	for _, r := range merged {
+		byID[r.ID] = r
+	}
+	if byID[1].Title != "Local title" {
+		t.Errorf("local-only rename lost: %+v", byID[1])
+	}
+	if _, ok := byID[2]; ok {
+		t.Errorf("deleted record returned")
+	}
+	if _, ok := byID[3]; ok {
+		t.Errorf("remote-deleted folder 3 kept: %+v", byID[3])
+	}
+	if byID[4].Parent != 0 {
+		t.Errorf("child 4 of deleted folder not moved to top level: %+v", byID[4])
+	}
+	if byID[5].Title != "Five local" {
+		t.Errorf("conflict with preferLocal (200 > 100) = %q", byID[5].Title)
+	}
+	if _, ok := byID[6]; !ok {
+		t.Errorf("local-only new bookmark lost")
+	}
+
+	// Orphaned child: remote deletes folder, local keeps it.
+	local2 := []BookmarkRecord{{ID: 3, Title: "Folder", Created: 30}, {ID: 4, URL: "gemini://four/", Title: "Four", Parent: 3, Created: 40}}
+	remote2 := []BookmarkRecord{{ID: 4, URL: "gemini://four/", Title: "Four", Parent: 3, Created: 40}}
+	merged2, _, _, _, err := mergeBookmarks(base[:4], local2, remote2, 4, 0, 0)
+	if err != nil {
+		t.Fatalf("merge2: %v", err)
+	}
+	for _, r := range merged2 {
+		if r.ID == 4 && r.Parent != 0 {
+			t.Errorf("orphan parent not cleared: %+v", r)
+		}
+		if r.ID == 3 {
+			t.Errorf("remote-deleted folder kept: %+v", r)
+		}
+	}
+
+	// Empty local store with no recorded local change must be refused.
+	if _, _, _, _, err := mergeBookmarks(base, nil, base, 5, 0, 100); err == nil {
+		t.Errorf("empty store safeguard did not trigger")
 	}
 }

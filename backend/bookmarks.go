@@ -40,10 +40,13 @@ const (
 )
 
 type bookmarksFile struct {
-	Format        int              `json:"format"`
-	MaxBookmarkID uint32           `json:"maxBookmarkId"`
-	RecentFolder  uint32           `json:"recentFolder,omitempty"`
-	Bookmarks     []BookmarkRecord `json:"bookmarks"`
+	Format        int    `json:"format"`
+	MaxBookmarkID uint32 `json:"maxBookmarkId"`
+	RecentFolder  uint32 `json:"recentFolder,omitempty"`
+	// Modified is Unix seconds of the last local change; used to resolve
+	// same-field edit conflicts against the remote sync archive timestamp.
+	Modified  int64            `json:"modified,omitempty"`
+	Bookmarks []BookmarkRecord `json:"bookmarks"`
 }
 
 // BookmarkStore owns bookmarks.json. Bookmarks used to live inside
@@ -174,6 +177,20 @@ func wireBookmarks(records []BookmarkRecord) []Bookmark {
 	return out
 }
 
+// Snapshot returns a copy of the stored records plus the sync metadata
+// (maxBookmarkId, recentFolder, local modified time) for the merge step.
+func (s *BookmarkStore) Snapshot() ([]BookmarkRecord, uint32, uint32, int64, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	bf, err := s.loadLocked()
+	if err != nil {
+		return nil, 0, 0, 0, err
+	}
+	recs := make([]BookmarkRecord, len(bf.Bookmarks))
+	copy(recs, bf.Bookmarks)
+	return recs, bf.MaxBookmarkID, bf.RecentFolder, bf.Modified, nil
+}
+
 // List returns all bookmarks in the frontend's display shape.
 func (s *BookmarkStore) List() ([]Bookmark, error) {
 	s.mutex.Lock()
@@ -222,6 +239,7 @@ func (s *BookmarkStore) Add(title, rawURL string) ([]Bookmark, error) {
 		Source:  bookmarkSourceLocal,
 	})
 	bf.MaxBookmarkID = nextID
+	bf.Modified = time.Now().Unix()
 	if err := s.saveLocked(bf); err != nil {
 		return nil, err
 	}
@@ -247,6 +265,7 @@ func (s *BookmarkStore) RemoveByURL(rawURL string) ([]Bookmark, error) {
 		kept = append(kept, rec)
 	}
 	bf.Bookmarks = kept
+	bf.Modified = time.Now().Unix()
 	if err := s.saveLocked(bf); err != nil {
 		return nil, err
 	}
@@ -310,6 +329,7 @@ func (s *BookmarkStore) Update(id uint32, title string, parentID uint32) ([]Book
 	}
 	rec := &bf.Bookmarks[idx]
 	rec.Title = title
+	bf.Modified = time.Now().Unix()
 	if rec.Parent != parentID {
 		var maxOrder int32
 		for _, other := range bf.Bookmarks {
@@ -355,6 +375,50 @@ func (s *BookmarkStore) RemoveByID(id uint32) ([]Bookmark, error) {
 		kept = append(kept, rec)
 	}
 	bf.Bookmarks = kept
+	bf.Modified = time.Now().Unix()
+	if err := s.saveLocked(bf); err != nil {
+		return nil, err
+	}
+	return wireBookmarks(bf.Bookmarks), nil
+}
+
+// ApplySynced replaces the whole store with the merged result of a sync
+// (every record becomes source "sync"); mergedModified is the sync archive's
+// [modified] bookmarks timestamp that becomes the new baseline.
+func (s *BookmarkStore) ApplySynced(records []BookmarkRecord, maxID uint32, recentFolder uint32, mergedModified int64) ([]Bookmark, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	bf, err := s.loadLocked()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]BookmarkRecord, 0, len(records))
+	for _, rec := range records {
+		rec.Source = bookmarkSourceSync
+		out = append(out, rec)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Parent != out[j].Parent {
+			return out[i].Parent < out[j].Parent
+		}
+		if out[i].Order != out[j].Order {
+			return out[i].Order < out[j].Order
+		}
+		return out[i].ID < out[j].ID
+	})
+	bf.Bookmarks = out
+	if maxID > bf.MaxBookmarkID {
+		bf.MaxBookmarkID = maxID
+	}
+	for _, rec := range out {
+		if rec.ID > bf.MaxBookmarkID {
+			bf.MaxBookmarkID = rec.ID
+		}
+	}
+	if recentFolder > 0 {
+		bf.RecentFolder = recentFolder
+	}
+	bf.Modified = mergedModified
 	if err := s.saveLocked(bf); err != nil {
 		return nil, err
 	}

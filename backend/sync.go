@@ -273,10 +273,13 @@ func readLineLimited(r *bufio.Reader, max int) (string, error) {
 // syncFetchData performs GET gemini://host[:port]<base>/data?<generation>.
 // It returns unchanged=true for status 40. The server certificate is pinned
 // on first use in KnownHosts (TOFU) and must be Ed25519 and in date.
-func syncFetchData(serverURL string, id *syncIdentity, kh *KnownHosts, gen uint64) (unchanged bool, newGen uint64, wire []byte, err error) {
-	host, port, basePath, err := parseSyncServer(serverURL)
+// dialSyncServer connects with TLS 1.3, presents the sync identity, and
+// validates the server certificate: in date, Ed25519, and matched against the
+// TOFU pin in KnownHosts (first use pins it).
+func dialSyncServer(serverURL string, id *syncIdentity, kh *KnownHosts) (conn *tls.Conn, host, port, basePath string, err error) {
+	host, port, basePath, err = parseSyncServer(serverURL)
 	if err != nil {
-		return false, 0, nil, err
+		return nil, "", "", "", err
 	}
 	cfg := &tls.Config{
 		MinVersion:         tls.VersionTLS13,
@@ -287,32 +290,43 @@ func syncFetchData(serverURL string, id *syncIdentity, kh *KnownHosts, gen uint6
 		},
 	}
 	dialer := &net.Dialer{Timeout: syncDialTimeout}
-	conn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(host, port), cfg)
+	c, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(host, port), cfg)
 	if err != nil {
-		return false, 0, nil, fmt.Errorf("failed to connect to sync server: %v", err)
+		return nil, "", "", "", fmt.Errorf("failed to connect to sync server: %v", err)
 	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(syncRequestTimeout))
-
-	state := conn.ConnectionState()
+	_ = c.SetDeadline(time.Now().Add(syncRequestTimeout))
+	state := c.ConnectionState()
 	if len(state.PeerCertificates) == 0 {
-		return false, 0, nil, fmt.Errorf("sync server sent no certificate")
+		c.Close()
+		return nil, "", "", "", fmt.Errorf("sync server sent no certificate")
 	}
 	serverCert := state.PeerCertificates[0]
 	now := time.Now()
 	if now.Before(serverCert.NotBefore) || now.After(serverCert.NotAfter) {
-		return false, 0, nil, fmt.Errorf("sync server certificate is expired or not yet valid")
+		c.Close()
+		return nil, "", "", "", fmt.Errorf("sync server certificate is expired or not yet valid")
 	}
 	if _, ok := serverCert.PublicKey.(ed25519.PublicKey); !ok {
-		return false, 0, nil, fmt.Errorf("sync server certificate must use an Ed25519 key")
+		c.Close()
+		return nil, "", "", "", fmt.Errorf("sync server certificate must use an Ed25519 key")
 	}
 	fp := sha256Hex(serverCert.Raw)
 	if kh != nil {
 		pinKey := "sync " + host + ":" + port
 		if err := kh.Check(pinKey, fp); err != nil {
-			return false, 0, nil, fmt.Errorf("sync server certificate: %v", err)
+			c.Close()
+			return nil, "", "", "", fmt.Errorf("sync server certificate: %v", err)
 		}
 	}
+	return c, host, port, basePath, nil
+}
+
+func syncFetchData(serverURL string, id *syncIdentity, kh *KnownHosts, gen uint64) (unchanged bool, newGen uint64, wire []byte, err error) {
+	conn, host, port, basePath, err := dialSyncServer(serverURL, id, kh)
+	if err != nil {
+		return false, 0, nil, err
+	}
+	defer conn.Close()
 
 	authority := net.JoinHostPort(host, port)
 	if port == "1965" {
@@ -1013,6 +1027,42 @@ func (sm *SyncManager) Sync() (SyncStatus, error) {
 	return sm.Status(), err
 }
 
+func (sm *SyncManager) loadBaseArchive() (*syncArchive, error) {
+	data, err := os.ReadFile(filepath.Join(sm.syncDir(), "base.zip"))
+	if err != nil {
+		return nil, err
+	}
+	archive, err := parseSyncArchive(data)
+	if err != nil {
+		return nil, err
+	}
+	return archive, nil
+}
+
+func emptySyncArchive() *syncArchive {
+	return &syncArchive{
+		Format: syncSupportedFormat,
+		Entries: map[string][]byte{
+			"sync.ini": []byte("format = 2\ngeneration = 0\nmaxbookmarkid = 0\n\n[modified]\n"),
+		},
+	}
+}
+
+func copySyncEntries(in map[string][]byte) map[string][]byte {
+	out := make(map[string][]byte, len(in)+2)
+	for k, v := range in {
+		cp := make([]byte, len(v))
+		copy(cp, v)
+		out[k] = cp
+	}
+	return out
+}
+
+// syncOnce performs a two-way sync of bookmarks: download the remote archive,
+// three-way merge bookmarks (base/local/remote), upload the merged archive when
+// it differs from the remote, and apply the result locally. Other native files
+// (books, visited, identities, trusted, snippets, sitespec) are preserved
+// verbatim from the remote archive; identities are also imported locally.
 func (sm *SyncManager) syncOnce() error {
 	settings, err := sm.settingsManager.LoadSettings()
 	if err != nil {
@@ -1030,74 +1080,176 @@ func (sm *SyncManager) syncOnce() error {
 		return err
 	}
 	st := sm.loadState()
-	baseGen := st.Generation
+	knownGen := st.Generation
+	var baseArchive *syncArchive
 	if st.Server != server || st.IdentityFingerprint != id.fingerprint {
-		// Different account or server: the old generation is meaningless.
+		// Different account or server: the old generation and base are meaningless.
 		if st.Server != "" || st.IdentityFingerprint != "" {
-			sm.logf("account/server changed: resetting generation (was %d)", baseGen)
+			sm.logf("account/server changed: resetting generation (was %d)", knownGen)
 		}
-		baseGen = 0
-	}
-	sm.logf("start: server=%s identity=%s known_generation=%d", server, id.fingerprint[:16], baseGen)
-	unchanged, newGen, wire, err := syncFetchData(server, id, sm.knownHosts, baseGen)
-	if err != nil {
-		return err
-	}
-	if unchanged {
-		sm.logf("up to date (generation %d)", baseGen)
-		st.Server = server
-		st.IdentityFingerprint = id.fingerprint
-		st.LastSync = time.Now().UTC().Format(time.RFC3339)
-		st.LastError = ""
-		return sm.saveState(st)
-	}
-	if newGen < baseGen {
-		return fmt.Errorf("sync server generation went backwards (%d after %d)", newGen, baseGen)
-	}
-	if newGen == 0 && len(wire) == 0 {
-		// Account exists on the server but nothing has been uploaded yet.
-		sm.logf("server has no data yet (generation 0)")
-		st.Server = server
-		st.IdentityFingerprint = id.fingerprint
-		st.Generation = 0
-		st.LastSync = time.Now().UTC().Format(time.RFC3339)
-		st.LastError = ""
-		return sm.saveState(st)
-	}
-	sm.logf("downloaded generation %d (%d bytes encrypted)", newGen, len(wire))
-	plain, err := decryptSyncData(wire, id.seed)
-	if err != nil {
-		return err
-	}
-	archive, err := parseSyncArchive(plain)
-	if err != nil {
-		return err
-	}
-	// Everything above was validated before touching local data (safeguard).
-	sm.logf("archive format %d: %d files, %d bookmarks, %d identities, max bookmark id %d",
-		archive.Format, len(archive.Entries), len(archive.Bookmarks), len(archive.Identities), archive.MaxBookmarkID)
-	imported := sm.importSyncIdentities(archive.Identities)
-	if err := sm.storeArchive(archive, plain, newGen, server, id.fingerprint); err != nil {
-		return fmt.Errorf("failed to store sync archive: %v", err)
-	}
-	if sm.bookmarkStore != nil {
-		if _, err := sm.bookmarkStore.ReplaceSynced(archive.Bookmarks, archive.MaxBookmarkID, archive.RecentFolder); err != nil {
-			return fmt.Errorf("failed to import synced bookmarks: %v", err)
+		knownGen = 0
+	} else if knownGen > 0 {
+		base, err := sm.loadBaseArchive()
+		if err != nil {
+			sm.logf("base archive unavailable (%v); refetching full archive", err)
+			knownGen = 0
+		} else {
+			baseArchive = base
 		}
 	}
-	// storeArchive wrote state before bookmarks; rewrite state with the
-	// success timestamp now that bookmarks are safely saved.
-	st = sm.loadState()
-	st.LastError = ""
-	if saveErr := sm.saveState(st); saveErr != nil {
-		return saveErr
+	sm.logf("start: server=%s identity=%s known_generation=%d", server, id.fingerprint[:16], knownGen)
+
+	for attempt := 0; attempt < 3; attempt++ {
+		unchanged, serverGen, wire, err := syncFetchData(server, id, sm.knownHosts, knownGen)
+		if err != nil {
+			return err
+		}
+		var remote *syncArchive
+		var remotePlain []byte
+		remoteGen := knownGen
+		if unchanged {
+			sm.logf("up to date with server (generation %d)", knownGen)
+			if baseArchive != nil {
+				remote = baseArchive
+			} else {
+				remote = emptySyncArchive()
+			}
+		} else {
+			if serverGen < knownGen {
+				return fmt.Errorf("sync server generation went backwards (%d after %d)", serverGen, knownGen)
+			}
+			remoteGen = serverGen
+			if serverGen == 0 && len(wire) == 0 {
+				sm.logf("server has no data yet (generation 0)")
+				remote = emptySyncArchive()
+			} else {
+				sm.logf("downloaded generation %d (%d bytes encrypted)", serverGen, len(wire))
+				plain, err := decryptSyncData(wire, id.seed)
+				if err != nil {
+					return err
+				}
+				archive, err := parseSyncArchive(plain)
+				if err != nil {
+					return err
+				}
+				if archive.Generation != 0 && archive.Generation != serverGen {
+					return fmt.Errorf("sync archive generation %d does not match server generation %d", archive.Generation, serverGen)
+				}
+				remote = archive
+				remotePlain = plain
+			}
+		}
+		remoteModified := syncModifiedBookmarks(remote.Entries)
+
+		var localRecords []BookmarkRecord
+		var localMax, localRecent uint32
+		var localModified int64
+		if sm.bookmarkStore != nil {
+			localRecords, localMax, localRecent, localModified, err = sm.bookmarkStore.Snapshot()
+			if err != nil {
+				return fmt.Errorf("failed to load local bookmarks: %v", err)
+			}
+		}
+		var baseRecords []BookmarkRecord
+		var baseMax uint32
+		if baseArchive != nil {
+			baseRecords = baseArchive.Bookmarks
+			baseMax = baseArchive.MaxBookmarkID
+		}
+		maxID := baseMax
+		if localMax > maxID {
+			maxID = localMax
+		}
+		if remote.MaxBookmarkID > maxID {
+			maxID = remote.MaxBookmarkID
+		}
+		merged, mergedMax, mergedModified, changed, err := mergeBookmarks(
+			baseRecords, localRecords, remote.Bookmarks, maxID, localModified, remoteModified)
+		if err != nil {
+			return err
+		}
+		sm.logf("merge: base=%d local=%d remote=%d -> %d bookmarks (changed=%v, local_modified=%d remote_modified=%d)",
+			len(baseRecords), len(localRecords), len(remote.Bookmarks), len(merged), changed, localModified, remoteModified)
+
+		finalArchive := remote
+		finalGen := remoteGen
+		var finalPlain []byte
+		if remotePlain != nil {
+			finalPlain = remotePlain
+		}
+		if changed {
+			entries := copySyncEntries(remote.Entries)
+			recent := remote.RecentFolder
+			if recent == 0 {
+				recent = localRecent
+			}
+			entries["bookmarks.ini"] = serializeBookmarksINI(merged, recent)
+			newGen := remoteGen + 1
+			entries["sync.ini"] = serializeSyncINI(entries, newGen, mergedMax, mergedModified)
+			plain, err := buildSyncArchiveZip(entries)
+			if err != nil {
+				return fmt.Errorf("failed to build sync archive: %v", err)
+			}
+			// Validate our own output before uploading (roundtrip safeguard).
+			archived, err := parseSyncArchive(plain)
+			if err != nil {
+				return fmt.Errorf("built sync archive failed validation: %v", err)
+			}
+			if archived.Generation != newGen {
+				return fmt.Errorf("built sync archive has generation %d, expected %d", archived.Generation, newGen)
+			}
+			wireOut, err := encryptSyncArchive(plain, id.seed)
+			if err != nil {
+				return fmt.Errorf("failed to encrypt sync archive: %v", err)
+			}
+			newServerGen, stale, err := uploadSyncData(server, id, sm.knownHosts, remoteGen, wireOut)
+			if err != nil {
+				return err
+			}
+			if stale {
+				sm.logf("upload was stale at generation %d (another client uploaded); retrying merge", remoteGen)
+				knownGen = remoteGen
+				continue
+			}
+			if newServerGen != newGen {
+				return fmt.Errorf("sync server assigned generation %d, expected %d", newServerGen, newGen)
+			}
+			sm.logf("uploaded generation %d (%d bytes encrypted)", newServerGen, len(wireOut))
+			finalArchive = archived
+			finalPlain = plain
+			finalGen = newServerGen
+		}
+
+		imported := sm.importSyncIdentities(finalArchive.Identities)
+		if imported != len(finalArchive.Identities) {
+			sm.logf("WARNING: imported %d of %d identities (see stderr for details)", imported, len(finalArchive.Identities))
+			logError("sync: imported %d of %d identities", imported, len(finalArchive.Identities))
+		}
+		if sm.bookmarkStore != nil {
+			if _, err := sm.bookmarkStore.ApplySynced(merged, mergedMax, finalArchive.RecentFolder, mergedModified); err != nil {
+				return fmt.Errorf("failed to save synced bookmarks: %v", err)
+			}
+		}
+		if finalPlain != nil {
+			if err := sm.storeArchive(finalArchive, finalPlain, finalGen, server, id.fingerprint); err != nil {
+				return fmt.Errorf("failed to store sync archive: %v", err)
+			}
+		} else {
+			// Archive unchanged (and nothing uploaded): just refresh state.
+			now := time.Now().UTC().Format(time.RFC3339)
+			st.Server = server
+			st.IdentityFingerprint = id.fingerprint
+			st.Generation = finalGen
+			st.LastSync = now
+			st.LastError = ""
+			if err := sm.saveState(st); err != nil {
+				return err
+			}
+		}
+		sm.logf("done: generation %d, bookmarks=%d identities=%d", finalGen, len(merged), imported)
+		return nil
 	}
-	if imported != len(archive.Identities) {
-		sm.logf("WARNING: imported %d of %d identities (see stderr for details)", imported, len(archive.Identities))
-		logError("sync: imported %d of %d identities", imported, len(archive.Identities))
-	}
-	sm.logf("done: generation %d stored, bookmarks=%d identities=%d", newGen, archive.MaxBookmarkID, imported)
-	return nil
+	return fmt.Errorf("sync upload kept conflicting with another client (stale); try again")
 }
 
 // ---- frontend messages -------------------------------------------------------
