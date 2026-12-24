@@ -149,19 +149,26 @@ func (s *BookmarkStore) saveLocked(bf bookmarksFile) error {
 	return nil
 }
 
-// wireBookmarks converts stored records to the simple shape the frontend
-// uses. Folder records (no URL) are omitted until folders get their own UI.
+// wireBookmarks converts stored records to the frontend shape, including
+// folder records (empty URL, IsFolder=true) so the bookmarks page can build
+// an expandable tree. Parent/Order are included for that tree.
 func wireBookmarks(records []BookmarkRecord) []Bookmark {
-	out := []Bookmark{}
+	out := make([]Bookmark, 0, len(records))
 	for _, rec := range records {
-		if rec.URL == "" {
-			continue
-		}
 		date := ""
 		if rec.Created > 0 {
 			date = time.Unix(rec.Created, 0).UTC().Format(time.RFC3339)
 		}
-		out = append(out, Bookmark{Title: rec.Title, URL: rec.URL, DateAdded: date})
+		out = append(out, Bookmark{
+			ID:        rec.ID,
+			Parent:    rec.Parent,
+			Order:     rec.Order,
+			Title:     rec.Title,
+			URL:       rec.URL,
+			DateAdded: date,
+			IsFolder:  rec.URL == "",
+			Tags:      rec.Tags,
+		})
 	}
 	return out
 }
@@ -234,6 +241,41 @@ func (s *BookmarkStore) RemoveByURL(rawURL string) ([]Bookmark, error) {
 	kept := make([]BookmarkRecord, 0, len(bf.Bookmarks))
 	for _, rec := range bf.Bookmarks {
 		if rec.URL == rawURL {
+			continue
+		}
+		kept = append(kept, rec)
+	}
+	bf.Bookmarks = kept
+	if err := s.saveLocked(bf); err != nil {
+		return nil, err
+	}
+	return wireBookmarks(bf.Bookmarks), nil
+}
+
+// RemoveByID deletes a record and, if it is a folder, all of its descendants.
+func (s *BookmarkStore) RemoveByID(id uint32) ([]Bookmark, error) {
+	if id == 0 {
+		return nil, fmt.Errorf("bookmark ID is required")
+	}
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	bf, err := s.loadLocked()
+	if err != nil {
+		return nil, err
+	}
+	remove := map[uint32]bool{id: true}
+	for changed := true; changed; {
+		changed = false
+		for _, rec := range bf.Bookmarks {
+			if rec.Parent != 0 && remove[rec.Parent] && !remove[rec.ID] {
+				remove[rec.ID] = true
+				changed = true
+			}
+		}
+	}
+	kept := make([]BookmarkRecord, 0, len(bf.Bookmarks))
+	for _, rec := range bf.Bookmarks {
+		if remove[rec.ID] {
 			continue
 		}
 		kept = append(kept, rec)

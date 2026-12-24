@@ -320,8 +320,15 @@ order = 1
 			t.Errorf("missing bookmark %q in %+v", want, list)
 		}
 	}
-	if urls[""] {
-		t.Errorf("folder record leaked into UI list")
+	// Folders are sent to the UI as folder entries for the expandable tree.
+	folderInList := false
+	for _, b := range list {
+		if b.IsFolder && b.ID == 2 && b.Title == "Folder" {
+			folderInList = true
+		}
+	}
+	if !folderInList {
+		t.Errorf("folder missing from UI list: %+v", list)
 	}
 	// Full Lagrange fields preserved in the store.
 	bf, err := bm.loadLocked()
@@ -608,5 +615,50 @@ func TestBookmarkStoreMigration(t *testing.T) {
 		if b.URL == "gemini://example.com/" {
 			t.Errorf("bookmark not removed")
 		}
+	}
+}
+
+func TestBookmarkStoreFolderRemoval(t *testing.T) {
+	setupHome(t)
+	sm, err := NewSettingsManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm, err := NewCertificateManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bm, err := NewBookmarkStore(cm.certDir, sm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := []BookmarkRecord{
+		{ID: 1, URL: "gemini://a.example/", Title: "A"},
+		{ID: 2, Title: "Folder"},
+		{ID: 3, URL: "gemini://b.example/", Title: "B", Parent: 2},
+		{ID: 4, Title: "Nested", Parent: 2},
+		{ID: 5, URL: "gemini://c.example/", Title: "C", Parent: 4},
+	}
+	if _, err := bm.ReplaceSynced(remote, 5, 0); err != nil {
+		t.Fatalf("replace: %v", err)
+	}
+	list, err := bm.RemoveByID(2)
+	if err != nil {
+		t.Fatalf("remove folder: %v", err)
+	}
+	// The folder and its descendants go; unrelated synced/local bookmarks stay.
+	for _, b := range list {
+		if b.URL == "gemini://b.example/" || b.URL == "gemini://c.example/" || b.IsFolder {
+			t.Errorf("descendant/folder survived removal: %+v", b)
+		}
+	}
+	foundA := false
+	for _, b := range list {
+		if b.URL == "gemini://a.example/" {
+			foundA = true
+		}
+	}
+	if !foundA {
+		t.Errorf("unrelated bookmark removed")
 	}
 }

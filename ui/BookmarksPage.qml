@@ -9,10 +9,13 @@ Rectangle {
     // Properties
     property real scaleFactor: 2
     property var bookmarks: []
+    property var expandedFolders: ({})
+    property int totalSites: 0
+    property int totalFolders: 0
 
     // Signals
     signal backClicked()
-    signal deleteBookmark(string url)
+    signal deleteBookmark(string ref)
     signal openBookmark(string url)
 
     function unloading() {
@@ -28,18 +31,92 @@ Rectangle {
         bookmarks = list
     }
 
-    // Any change to `bookmarks` (from updateBookmarks or the property binding)
-    // rebuilds the model; the Repeater keeps the rendered items in sync without
-    // the destroy/create overlap that caused a momentary duplicate list.
-    onBookmarksChanged: {
-        bookmarkModel.clear()
-        for (var i = 0; i < bookmarks.length; i++) {
-            bookmarkModel.append({
-                "title": bookmarks[i].title || "Untitled",
-                "url": bookmarks[i].url || ""
+    function folderKeyFor(rec, depth) {
+        if (rec.id)
+            return "id:" + rec.id
+        return "k:" + (rec.url || rec.title || "") + ":" + depth
+    }
+
+    // Rebuild the flattened visible list from the bookmarks array: roots first
+    // (parent 0 or unknown parent), children under their folder, sorted by
+    // Lagrange order then title. Folders collapse/expand via expandedFolders.
+    function rebuild() {
+        var records = bookmarks || []
+        var byId = {}
+        for (var i = 0; i < records.length; i++) {
+            if (records[i].id)
+                byId[String(records[i].id)] = records[i]
+        }
+        var children = {}
+        for (var j = 0; j < records.length; j++) {
+            var rec = records[j]
+            var pid = 0
+            if (rec.parent && byId[String(rec.parent)] && String(rec.parent) !== String(rec.id))
+                pid = rec.parent
+            var key = String(pid)
+            if (!children[key])
+                children[key] = []
+            children[key].push(rec)
+        }
+        for (var k in children) {
+            children[k].sort(function(a, b) {
+                var ao = a.order || 0
+                var bo = b.order || 0
+                if (ao !== bo)
+                    return ao - bo
+                var af = (a.isFolder === true || !a.url) ? 0 : 1
+                var bf = (b.isFolder === true || !b.url) ? 0 : 1
+                if (af !== bf)
+                    return af - bf
+                return String(a.title || "").toLowerCase().localeCompare(String(b.title || "").toLowerCase())
             })
         }
+        bookmarkModel.clear()
+        totalSites = 0
+        totalFolders = 0
+        for (var n = 0; n < records.length; n++) {
+            if (records[n].isFolder === true || !records[n].url)
+                totalFolders++
+            else
+                totalSites++
+        }
+        appendLevel(children, 0, 0)
     }
+
+    function appendLevel(children, parentKey, depth) {
+        var list = children[String(parentKey)] || []
+        for (var i = 0; i < list.length; i++) {
+            var rec = list[i]
+            var isFolder = rec.isFolder === true || !rec.url
+            var key = folderKeyFor(rec, depth)
+            var kids = children[String(rec.id)] || []
+            var expanded = isFolder && expandedFolders[key] === true
+            bookmarkModel.append({
+                "bmId": rec.id || 0,
+                "title": rec.title || "Untitled",
+                "url": rec.url || "",
+                "isFolder": isFolder,
+                "depth": depth,
+                "expanded": expanded,
+                "childCount": kids.length,
+                "folderKey": key
+            })
+            if (isFolder && expanded)
+                appendLevel(children, String(rec.id), depth + 1)
+        }
+    }
+
+    function toggleFolder(key) {
+        var copy = {}
+        for (var k in expandedFolders)
+            copy[k] = expandedFolders[k]
+        copy[key] = !(expandedFolders[key] === true)
+        expandedFolders = copy
+        rebuild()
+    }
+
+    // Any change to `bookmarks` rebuilds the visible model.
+    onBookmarksChanged: rebuild()
 
     ListModel {
         id: bookmarkModel
@@ -92,7 +169,8 @@ Rectangle {
                 }
 
                 Text {
-                    text: bookmarkModel.count + (bookmarkModel.count === 1 ? " site" : " sites")
+                    text: totalSites + (totalSites === 1 ? " site" : " sites")
+                          + (totalFolders > 0 ? " · " + totalFolders + (totalFolders === 1 ? " folder" : " folders") : "")
                     font.family: "Maple Mono"
                     font.pixelSize: Math.round(12 * scaleFactor)
                     color: "#555555"
@@ -140,11 +218,18 @@ Rectangle {
                     delegate: BookmarkItem {
                         width: bookmarksPage.width - 40 * bookmarksPage.scaleFactor
                         scaleFactor: bookmarksPage.scaleFactor
-                        bookmarkTitle: title
-                        bookmarkUrl: url
+                        depth: model.depth
+                        bookmarkId: model.bmId
+                        bookmarkTitle: model.title
+                        bookmarkUrl: model.url
+                        isFolder: model.isFolder
+                        expanded: model.expanded
+                        childCount: model.childCount
+                        folderKey: model.folderKey
 
-                        onOpenClicked: (u) => openBookmark(u)
-                        onDeleteClicked: (u) => deleteBookmark(u)
+                        onOpenClicked: (u) => bookmarksPage.openBookmark(u)
+                        onDeleteClicked: (ref) => bookmarksPage.deleteBookmark(ref)
+                        onToggleClicked: (key) => bookmarksPage.toggleFolder(key)
                     }
                 }
             }

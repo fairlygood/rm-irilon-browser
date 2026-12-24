@@ -108,11 +108,16 @@ type Message struct {
 	Content string
 }
 
-// Bookmark represents a saved URL with metadata
+// Bookmark represents a saved URL (or folder) with metadata
 type Bookmark struct {
+	ID        uint32 `json:"id,omitempty"`
+	Parent    uint32 `json:"parent,omitempty"`
+	Order     int32  `json:"order,omitempty"`
 	Title     string `json:"title"`
 	URL       string `json:"url"`
 	DateAdded string `json:"dateAdded"` // ISO 8601 format
+	IsFolder  bool   `json:"isFolder,omitempty"`
+	Tags      string `json:"tags,omitempty"`
 }
 
 // BookmarkResponse represents the response structure for bookmark operations
@@ -1250,20 +1255,40 @@ func (b *GeminiBackend) handleAddBookmark(replier *BackendReplier, content strin
 	b.sendBookmarkResponse(replier, BookmarkResponse{Success: true, Bookmarks: bookmarks})
 }
 
-// handleRemoveBookmark removes a bookmark by URL.
-func (b *GeminiBackend) handleRemoveBookmark(replier *BackendReplier, rawURL string) {
-	if rawURL == "" {
-		b.sendBookmarkResponse(replier, BookmarkResponse{
-			Success: false,
-			Error:   "URL parameter is required",
-		})
-		return
+// handleRemoveBookmark removes a bookmark by URL, or by numeric ID when the
+// frontend sends {"id": N} (used for folders, which have no URL).
+func (b *GeminiBackend) handleRemoveBookmark(replier *BackendReplier, content string) {
+	trimmed := strings.TrimSpace(content)
+	var bookmarks []Bookmark
+	var err error
+	if strings.HasPrefix(trimmed, "{") {
+		var req struct {
+			ID  uint32 `json:"id"`
+			URL string `json:"url"`
+		}
+		if jErr := json.Unmarshal([]byte(trimmed), &req); jErr != nil {
+			b.sendBookmarkResponse(replier, BookmarkResponse{
+				Success: false,
+				Error:   "Invalid bookmark reference",
+			})
+			return
+		}
+		if req.ID > 0 {
+			bookmarks, err = b.bookmarkStore.RemoveByID(req.ID)
+		} else if req.URL != "" {
+			bookmarks, err = b.bookmarkStore.RemoveByURL(req.URL)
+		} else {
+			err = fmt.Errorf("bookmark ID or URL is required")
+		}
+	} else if trimmed == "" {
+		err = fmt.Errorf("URL parameter is required")
+	} else {
+		bookmarks, err = b.bookmarkStore.RemoveByURL(trimmed)
 	}
-	bookmarks, err := b.bookmarkStore.RemoveByURL(rawURL)
 	if err != nil {
 		b.sendBookmarkResponse(replier, BookmarkResponse{
 			Success: false,
-			Error:   fmt.Sprintf("Failed to save bookmarks: %v", err),
+			Error:   err.Error(),
 		})
 		return
 	}
