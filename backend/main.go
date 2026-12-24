@@ -38,12 +38,14 @@ const (
 	GEMINI_RESPONSE       = 101
 
 	// Bookmark message types
-	BOOKMARK_ADD        = 201
-	BOOKMARK_REMOVE     = 202
-	BOOKMARK_LIST       = 203
-	BOOKMARK_UPDATE     = 204 // edit title / move to another folder
-	BOOKMARK_ADD_FOLDER = 205 // create a new folder
-	BOOKMARK_RESPONSE   = 301
+	BOOKMARK_ADD         = 201
+	BOOKMARK_REMOVE      = 202
+	BOOKMARK_LIST        = 203
+	BOOKMARK_UPDATE      = 204 // edit title / move to another folder
+	BOOKMARK_ADD_FOLDER  = 205 // create a new folder
+	BOOKMARK_SUBSCRIBE   = 206 // subscribe to a feed page (Lagrange tags)
+	BOOKMARK_UNSUBSCRIBE = 207 // remove feed subscription tags
+	BOOKMARK_RESPONSE    = 301
 
 	// Input message types
 	INPUT_REQUEST  = 401 // Backend requests input from frontend
@@ -90,6 +92,14 @@ const (
 	SYNC_NOW             = 903 // Frontend asks to run a sync immediately
 	SYNC_RESPONSE        = 904 // Backend reports sync result + status
 	SYNC_TRUST_SERVER    = 905 // Frontend trusts the pending sync server fingerprint
+
+	// Feeds
+	FEEDS_GET             = 911 // Frontend requests subscribed feed list
+	FEEDS_RESPONSE        = 912 // Backend sends feed list with unread counts
+	FEED_ENTRIES_GET      = 913 // Frontend requests entries of one subscription
+	FEED_ENTRIES_RESPONSE = 914 // Backend sends entries
+	FEEDS_REFRESH         = 915 // Frontend asks to refresh all subscriptions
+	FEED_MARK_READ        = 916 // Frontend marks an entry / feed read
 
 	// Inline image message types
 	INLINE_IMAGE_REQUEST  = 150 // Frontend requests inline image fetch
@@ -1144,6 +1154,7 @@ type GeminiBackend struct {
 	session            *SessionStore
 	bookmarkStore      *BookmarkStore
 	syncManager        *SyncManager
+	feeds              *FeedManager
 	autoSyncStarted    atomic.Bool
 	bypassedURLs       map[string]bool // Hosts that have bypassed certificate validation
 	bypassedURLsMutex  sync.RWMutex    // Mutex to protect bypassedURLs map
@@ -1202,6 +1213,10 @@ func (b *GeminiBackend) HandleMessage(replier *BackendReplier, message Message) 
 		b.handleUpdateBookmark(replier, message.Content)
 	case BOOKMARK_ADD_FOLDER:
 		b.handleAddFolderBookmark(replier, message.Content)
+	case BOOKMARK_SUBSCRIBE:
+		b.handleSubscribeBookmark(replier, message.Content)
+	case BOOKMARK_UNSUBSCRIBE:
+		b.handleUnsubscribeBookmark(replier, message.Content)
 	case CERTIFICATE_LIST:
 		b.handleListCertificates(replier)
 	case CERTIFICATE_GENERATE:
@@ -1246,6 +1261,14 @@ func (b *GeminiBackend) HandleMessage(replier *BackendReplier, message Message) 
 		go b.handleSyncNow(replier)
 	case SYNC_TRUST_SERVER:
 		go b.handleSyncTrust(replier)
+	case FEEDS_GET:
+		b.handleFeedsGet(replier)
+	case FEEDS_REFRESH:
+		go b.handleFeedsRefresh(replier)
+	case FEED_ENTRIES_GET:
+		b.handleFeedEntriesGet(replier, message.Content)
+	case FEED_MARK_READ:
+		b.handleFeedMarkRead(replier, message.Content)
 	}
 }
 
@@ -1361,6 +1384,45 @@ func (b *GeminiBackend) handleAddFolderBookmark(replier *BackendReplier, content
 			Success: false,
 			Error:   err.Error(),
 		})
+		return
+	}
+	b.sendBookmarkResponse(replier, BookmarkResponse{Success: true, Bookmarks: bookmarks})
+}
+
+// handleSubscribeBookmark tags a page as a Lagrange-style feed subscription.
+// Request: {"url": "...", "title": "...", "type": "gemini|headings|tinylog",
+// "ignoreWeb": false}
+func (b *GeminiBackend) handleSubscribeBookmark(replier *BackendReplier, content string) {
+	var req struct {
+		URL       string `json:"url"`
+		Title     string `json:"title"`
+		Type      string `json:"type"`
+		IgnoreWeb bool   `json:"ignoreWeb"`
+	}
+	if err := json.Unmarshal([]byte(content), &req); err != nil {
+		b.sendBookmarkResponse(replier, BookmarkResponse{Success: false, Error: "invalid subscription request"})
+		return
+	}
+	bookmarks, err := b.bookmarkStore.SetSubscription(req.URL, req.Title, req.Type, req.IgnoreWeb)
+	if err != nil {
+		b.sendBookmarkResponse(replier, BookmarkResponse{Success: false, Error: err.Error()})
+		return
+	}
+	b.sendBookmarkResponse(replier, BookmarkResponse{Success: true, Bookmarks: bookmarks})
+}
+
+// handleUnsubscribeBookmark removes feed tags from a bookmark.
+func (b *GeminiBackend) handleUnsubscribeBookmark(replier *BackendReplier, content string) {
+	var req struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal([]byte(content), &req); err != nil || strings.TrimSpace(req.URL) == "" {
+		b.sendBookmarkResponse(replier, BookmarkResponse{Success: false, Error: "URL is required"})
+		return
+	}
+	bookmarks, err := b.bookmarkStore.RemoveSubscription(strings.TrimSpace(req.URL))
+	if err != nil {
+		b.sendBookmarkResponse(replier, BookmarkResponse{Success: false, Error: err.Error()})
 		return
 	}
 	b.sendBookmarkResponse(replier, BookmarkResponse{Success: true, Bookmarks: bookmarks})
@@ -2145,18 +2207,64 @@ func (b *GeminiBackend) handlePageInfo(replier *BackendReplier, content string) 
 			fingerprint = fp
 		}
 	}
+	// Associated client identity for this host (presented when the server asks).
+	clientFP := ""
+	clientSubject := ""
+	if host != "" {
+		if fp, err := b.certificateManager.GetCertificateForDomain(host); err == nil && fp != "" {
+			clientFP = fp
+			if certs, err := b.certificateManager.ListCertificates(); err == nil {
+				for _, c := range certs {
+					if c.Fingerprint == fp {
+						clientSubject = c.Subject
+						break
+					}
+				}
+			}
+		}
+	}
+	// Feed subscription state for this exact page URL.
+	subscribed := false
+	feedType := ""
+	if b.bookmarkStore != nil {
+		if recs, _, _, _, err := b.bookmarkStore.Snapshot(); err == nil {
+			for _, rec := range recs {
+				if rec.URL != req.URL || !hasTag(rec.Tags, ".subscribed") || hasTag(rec.Tags, ".trash") {
+					continue
+				}
+				subscribed = true
+				feedType = "gemini"
+				if hasTag(rec.Tags, ".tinylog") {
+					feedType = "tinylog"
+				} else if hasTag(rec.Tags, ".headings") {
+					feedType = "headings"
+				} else if hasTag(rec.Tags, ".autodetect") {
+					feedType = "autodetect"
+				}
+				break
+			}
+		}
+	}
 	response := struct {
-		Success     bool   `json:"success"`
-		URL         string `json:"url"`
-		Host        string `json:"host"`
-		Fingerprint string `json:"fingerprint"`
-		Bypassed    bool   `json:"bypassed"`
+		Success           bool   `json:"success"`
+		URL               string `json:"url"`
+		Host              string `json:"host"`
+		Fingerprint       string `json:"fingerprint"`
+		Bypassed          bool   `json:"bypassed"`
+		ClientFingerprint string `json:"clientFingerprint,omitempty"`
+		ClientSubject     string `json:"clientSubject,omitempty"`
+		Subscribed        bool   `json:"subscribed"`
+		FeedType          string `json:"feedType,omitempty"`
 	}{
-		Success:     true,
-		URL:         req.URL,
-		Host:        host,
-		Fingerprint: fingerprint,
-		Bypassed:    b.isBypassedURL(req.URL),
+		Success:           true,
+		URL:               req.URL,
+		Host:              host,
+		Fingerprint:       fingerprint,
+		Bypassed:          b.isBypassedURL(req.URL),
+		ClientFingerprint: clientFP,
+		ClientSubject:     clientSubject,
+		Subscribed:        subscribed,
+		FeedType:          feedType,
 	}
 	data, err := json.Marshal(response)
 	if err != nil {
@@ -2821,6 +2929,7 @@ func main() {
 		syncManager:        syncManager,
 		bypassedURLs:       make(map[string]bool),
 	}
+	backend.feeds = NewFeedManager(backend, bookmarkStore, certificateManager.certDir)
 
 	app, err := NewAppLoad(socketPath, backend)
 	if err != nil {

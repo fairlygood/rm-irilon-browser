@@ -13,6 +13,7 @@ Rectangle {
     property int globalPadding: 60
     property bool showSettingsPage: false
     property bool showBookmarksPage: false
+    property bool showFeedsPage: false
     property string currentUrl: ""
     property string currentPageContent: "Welcome to the Gemini Browser!\n\nEnter a Gemini URL above to begin browsing."
     property bool plainText: false
@@ -32,6 +33,11 @@ Rectangle {
     signal editBookmarkRequested(var bookmark)
     signal trustSyncServer()
     signal addFolderRequested()
+    signal openFeedsRequested()
+    signal feedsListRequested()
+    signal feedsRefreshRequested()
+    signal feedEntriesRequested(int feedId)
+    signal feedMarkReadRequested(var payload)
 
     function unloading() {
     }
@@ -108,6 +114,14 @@ Rectangle {
         }
     }
 
+    function updateFeeds(response) {
+        if (feedsPage) feedsPage.updateFeeds(response)
+    }
+
+    function updateFeedEntries(response) {
+        if (feedsPage) feedsPage.updateEntries(response)
+    }
+
     function updateSyncStatus(status) {
         if (settingsPage) {
             settingsPage.updateSyncStatus(status)
@@ -170,6 +184,9 @@ Rectangle {
         onAddFolderRequested: {
             contentArea.addFolderRequested()
         }
+        onOpenFeeds: {
+            contentArea.openFeedsRequested()
+        }
         onSyncNow: {
             contentArea.syncNowRequested()
         }
@@ -184,6 +201,26 @@ Rectangle {
         }
     }
 
+    // Feeds page (shown when showFeedsPage is true)
+    FeedsPage {
+        id: feedsPage
+        anchors.fill: parent
+        visible: showFeedsPage
+        scaleFactor: contentArea.scaleFactor
+
+        onBackClicked: browserWindow.showFeedsPage = false
+        onFeedsRequested: contentArea.feedsListRequested()
+        onRefreshRequested: contentArea.feedsRefreshRequested()
+        onEntriesRequested: (id) => contentArea.feedEntriesRequested(id)
+        onEntryOpened: (url) => {
+            if (!browserWindow.shouldNavigate(url)) return
+            browserWindow.urlChanged(url)
+            browserWindow.showFeedsPage = false
+        }
+        onMarkReadRequested: (feedId, url) => contentArea.feedMarkReadRequested({"id": feedId, "url": url, "all": false})
+        onMarkAllReadRequested: (feedId) => contentArea.feedMarkReadRequested({"id": feedId, "all": true})
+    }
+
     // Main content area (shown when neither bookmarks nor settings page is visible).
     // ScreenModeItem (xochitl's own QML type) selects the e-ink waveform for
     // this area: Animation while scrolling for fast partial updates, Content
@@ -195,7 +232,7 @@ Rectangle {
         anchors.rightMargin: globalPadding * scaleFactor
         anchors.topMargin: globalPadding
         anchors.bottomMargin: globalPadding
-        visible: !showSettingsPage && !showBookmarksPage
+        visible: !showSettingsPage && !showBookmarksPage && !showFeedsPage
         mode: (mainContentFlick.moving || mainContentFlick.flicking)
               ? ScreenModeItem.Animation
               : ScreenModeItem.Content
@@ -239,7 +276,7 @@ Rectangle {
         anchors.top: parent.top
         anchors.bottom: parent.bottom
         width: Math.max(40, Math.round(globalPadding * scaleFactor))
-        visible: !showSettingsPage && !showBookmarksPage
+        visible: !showSettingsPage && !showBookmarksPage && !showFeedsPage
 
         TapHandler {
             onTapped: contentArea.scrollByPage(-1)
@@ -253,7 +290,7 @@ Rectangle {
         anchors.top: parent.top
         anchors.bottom: parent.bottom
         width: Math.max(40, Math.round(globalPadding * scaleFactor))
-        visible: !showSettingsPage && !showBookmarksPage
+        visible: !showSettingsPage && !showBookmarksPage && !showFeedsPage
 
         TapHandler {
             onTapped: contentArea.scrollByPage(1)

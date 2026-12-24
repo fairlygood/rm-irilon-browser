@@ -17,6 +17,7 @@ Rectangle {
     property bool isBookmarked: false
     property bool showSettingsPage: false
     property bool showBookmarksPage: false
+    property bool showFeedsPage: false
     // History is owned by the root window (main.qml); only the computed
     // back/forward availability is needed down here for the URL bar buttons.
     property bool canGoBack: false
@@ -122,6 +123,13 @@ Rectangle {
         }
     }
 
+    onShowFeedsPageChanged: {
+        contentArea.showFeedsPage = showFeedsPage
+        if (parent && parent.showFeedsPage !== showFeedsPage) {
+            parent.showFeedsPage = showFeedsPage
+        }
+    }
+
     
     // Signals
     signal close()
@@ -147,6 +155,11 @@ Rectangle {
     signal editBookmarkRequested(var bookmark)
     signal trustSyncServer()
     signal addFolderRequested()
+    signal openFeedsRequested()
+    signal feedsListRequested()
+    signal feedsRefreshRequested()
+    signal feedEntriesRequested(int feedId)
+    signal feedMarkReadRequested(var payload)
 
     function unloading() {
     }
@@ -182,6 +195,14 @@ Rectangle {
         contentArea.updateBookmarksPage(bookmarks)
     }
 
+    function updateFeeds(response) {
+        contentArea.updateFeeds(response)
+    }
+
+    function updateFeedEntries(response) {
+        contentArea.updateFeedEntries(response)
+    }
+
     function updateSyncStatus(status) {
         contentArea.updateSyncStatus(status)
     }
@@ -206,7 +227,7 @@ Rectangle {
         URLBar {
             id: urlBar
             Layout.fillWidth: true
-            visible: !browserWindow.showSettingsPage && !browserWindow.showBookmarksPage
+            visible: !browserWindow.showSettingsPage && !browserWindow.showBookmarksPage && !browserWindow.showFeedsPage
             scaleFactor: browserWindow.scaleFactor || 2.0
             currentUrl: browserWindow.currentUrl || ""
             showSettingsPage: browserWindow.showSettingsPage || false
@@ -235,7 +256,7 @@ Rectangle {
             Layout.fillWidth: true
             height: Math.round(10 * scaleFactor)
             color: "transparent"
-            visible: !browserWindow.showSettingsPage && !browserWindow.showBookmarksPage
+            visible: !browserWindow.showSettingsPage && !browserWindow.showBookmarksPage && !browserWindow.showFeedsPage
         }
 
         // Content area
@@ -248,6 +269,7 @@ Rectangle {
             globalPadding: browserWindow.globalPadding || 30
             showSettingsPage: browserWindow.showSettingsPage || false
             showBookmarksPage: browserWindow.showBookmarksPage || false
+            showFeedsPage: browserWindow.showFeedsPage || false
             currentUrl: browserWindow.currentUrl || ""
             currentPageContent: browserWindow.currentPageContent
             bookmarks: browserWindow.bookmarks
@@ -285,6 +307,21 @@ Rectangle {
             }
             onAddFolderRequested: {
                 browserWindow.addFolderRequested()
+            }
+            onOpenFeedsRequested: {
+                browserWindow.openFeedsRequested()
+            }
+            onFeedsListRequested: {
+                browserWindow.feedsListRequested()
+            }
+            onFeedsRefreshRequested: {
+                browserWindow.feedsRefreshRequested()
+            }
+            onFeedEntriesRequested: (feedId) => {
+                browserWindow.feedEntriesRequested(feedId)
+            }
+            onFeedMarkReadRequested: (payload) => {
+                browserWindow.feedMarkReadRequested(payload)
             }
             onCertificateListRequested: {
                 listCertificatesRequested()

@@ -20,6 +20,7 @@ Rectangle {
     property bool isBookmarked: false
     property bool showSettingsPage: false
     property bool showBookmarksPage: false
+    property bool showFeedsPage: false
     property var bookmarks: []
     property var history: []
     property int historyIndex: -1
@@ -75,6 +76,10 @@ Rectangle {
 
     onShowBookmarksPageChanged: {
         browserWindow.showBookmarksPage = showBookmarksPage
+    }
+
+    onShowFeedsPageChanged: {
+        browserWindow.showFeedsPage = showFeedsPage
     }
 
     signal close()
@@ -266,6 +271,10 @@ Rectangle {
         pageInfoDialog.host = ""
         pageInfoDialog.fingerprint = ""
         pageInfoDialog.bypassed = false
+        pageInfoDialog.clientFingerprint = ""
+        pageInfoDialog.clientSubject = ""
+        pageInfoDialog.subscribed = false
+        pageInfoDialog.feedType = ""
         pageInfoDialog.visible = true
         endpoint.sendMessage(619, JSON.stringify({"url": url})) // PAGE_INFO_GET
     }
@@ -432,7 +441,17 @@ Rectangle {
                         pageInfoDialog.host = info.host || ""
                         pageInfoDialog.fingerprint = info.fingerprint || ""
                         pageInfoDialog.bypassed = info.bypassed === true
+                        pageInfoDialog.clientFingerprint = info.clientFingerprint || ""
+                        pageInfoDialog.clientSubject = info.clientSubject || ""
+                        pageInfoDialog.subscribed = info.subscribed === true
+                        pageInfoDialog.feedType = info.feedType || ""
                     }
+                } else if (type === 912) {  // FEEDS_RESPONSE
+                    var feedsResp = JSON.parse(contents)
+                    browserWindow.updateFeeds(feedsResp)
+                } else if (type === 914) {  // FEED_ENTRIES_RESPONSE
+                    var entriesResp = JSON.parse(contents)
+                    browserWindow.updateFeedEntries(entriesResp)
                 } else if (type === 610) {  // CERTIFICATE_EXPIRED
                     var response = JSON.parse(contents)
                     var expiredPage = (response && response.url) || lastShownUrl || ""
@@ -483,6 +502,26 @@ Rectangle {
         }
         onAddFolderRequested: {
             addFolderDialog.openFor(mainWindow.bookmarks)
+        }
+        onOpenFeedsRequested: {
+            mainWindow.showBookmarksPage = false
+            browserWindow.showBookmarksPage = false
+            mainWindow.showFeedsPage = true
+            browserWindow.showFeedsPage = true
+            endpoint.sendMessage(911, "{}") // FEEDS_GET
+            endpoint.sendMessage(915, "{}") // FEEDS_REFRESH
+        }
+        onFeedsListRequested: {
+            endpoint.sendMessage(911, "{}") // FEEDS_GET
+        }
+        onFeedsRefreshRequested: {
+            endpoint.sendMessage(915, "{}") // FEEDS_REFRESH
+        }
+        onFeedEntriesRequested: (feedId) => {
+            endpoint.sendMessage(913, JSON.stringify({"id": feedId})) // FEED_ENTRIES_GET
+        }
+        onFeedMarkReadRequested: (payload) => {
+            endpoint.sendMessage(916, JSON.stringify(payload)) // FEED_MARK_READ
         }
 
         Component.onCompleted: {
@@ -736,6 +775,25 @@ Rectangle {
         }
         onRemoveBypass: (host) => {
             endpoint.sendMessage(618, host) // BYPASS_REMOVE
+        }
+        onSubscribeRequested: {
+            pageInfoDialog.visible = false
+            subscribeDialog.openFor(pageInfoDialog.pageUrl, pageInfoDialog.feedType)
+        }
+        onUnsubscribeRequested: {
+            pageInfoDialog.visible = false
+            endpoint.sendMessage(207, JSON.stringify({"url": pageInfoDialog.pageUrl})) // BOOKMARK_UNSUBSCRIBE
+        }
+    }
+
+    // Subscribe to feed dialog
+    SubscribeDialog {
+        id: subscribeDialog
+        scaleFactor: parent.scaleFactor
+        visible: false
+
+        onSubscribeRequested: (payload) => {
+            endpoint.sendMessage(206, JSON.stringify(payload)) // BOOKMARK_SUBSCRIBE
         }
     }
 

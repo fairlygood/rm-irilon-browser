@@ -19,6 +19,7 @@ Rectangle {
     signal editBookmarkRequested(var bookmark)
     signal openBookmark(string url)
     signal addFolderRequested()
+    signal openFeeds()
     signal syncNow()
 
     function updateSyncStatus(status) {
@@ -204,6 +205,28 @@ Rectangle {
                     font.pixelSize: Math.round(12 * scaleFactor)
                     color: "#555555"
                     Layout.alignment: Qt.AlignVCenter
+                }
+
+                Button {
+                    id: feedsButton
+                    Layout.preferredWidth: 36 * scaleFactor
+                    Layout.preferredHeight: 36 * scaleFactor
+                    Layout.alignment: Qt.AlignVCenter
+                    padding: 8 * scaleFactor
+                    background: Rectangle {
+                        color: "#ffffff"
+                        border.color: "#000000"
+                        border.width: 2
+                    }
+                    onClicked: bookmarksPage.openFeeds()
+                    contentItem: Image {
+                        anchors.centerIn: parent
+                        width: 16 * scaleFactor
+                        height: 16 * scaleFactor
+                        source: "qrc:/ui/rss.svg"
+                        fillMode: Image.PreserveAspectFit
+                        opacity: 0.75
+                    }
                 }
 
                 Button {

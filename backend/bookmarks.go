@@ -317,6 +317,146 @@ func (s *BookmarkStore) RemoveByURL(rawURL string) ([]Bookmark, error) {
 	return wireBookmarks(bf.Bookmarks), nil
 }
 
+// hasTag reports whether tags contains the exact whitespace-delimited tag.
+func hasTag(tags, want string) bool {
+	for _, tag := range strings.Fields(tags) {
+		if tag == want {
+			return true
+		}
+	}
+	return false
+}
+
+// feedTagFlags are Lagrange's subscription tags.
+var feedTagFlags = []string{".subscribed", ".headings", ".tinylog", ".autodetect", ".ignoreweb"}
+
+// SetSubscription tags a bookmark as a Lagrange-style feed subscription
+// (creating the bookmark if missing). feedType is "gemini" (dated links),
+// "headings" (gemlog headings) or "tinylog". Existing other tags are kept.
+func (s *BookmarkStore) SetSubscription(rawURL, title, feedType string, ignoreWeb bool) ([]Bookmark, error) {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return nil, fmt.Errorf("URL is required")
+	}
+	if feedType != "headings" && feedType != "tinylog" {
+		feedType = "gemini"
+	}
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	bf, err := s.loadLocked()
+	if err != nil {
+		return nil, err
+	}
+	tagsFor := func(existing string) string {
+		keep := make([]string, 0, 4)
+		for _, tag := range strings.Fields(existing) {
+			skip := false
+			for _, flag := range feedTagFlags {
+				if tag == flag {
+					skip = true
+					break
+				}
+			}
+			if !skip {
+				keep = append(keep, tag)
+			}
+		}
+		keep = append(keep, ".subscribed")
+		if feedType == "headings" {
+			keep = append(keep, ".headings")
+		} else if feedType == "tinylog" {
+			keep = append(keep, ".tinylog")
+		}
+		if ignoreWeb {
+			keep = append(keep, ".ignoreweb")
+		}
+		return strings.Join(keep, " ")
+	}
+	idx := -1
+	var maxOrder int32
+	nextID := bf.MaxBookmarkID + 1
+	for i, rec := range bf.Bookmarks {
+		if rec.ID >= nextID {
+			nextID = rec.ID + 1
+		}
+		if rec.URL == rawURL && idx < 0 {
+			idx = i
+		}
+		if rec.Parent == 0 && rec.Order > maxOrder {
+			maxOrder = rec.Order
+		}
+	}
+	now := time.Now().Unix()
+	if idx >= 0 {
+		rec := &bf.Bookmarks[idx]
+		if t := strings.TrimSpace(title); t != "" {
+			rec.Title = t
+		}
+		rec.Tags = tagsFor(rec.Tags)
+	} else {
+		if strings.TrimSpace(title) == "" {
+			title = rawURL
+		}
+		bf.Bookmarks = append(bf.Bookmarks, BookmarkRecord{
+			ID:      nextID,
+			URL:     rawURL,
+			Title:   strings.TrimSpace(title),
+			Tags:    tagsFor(""),
+			Created: now,
+			Order:   maxOrder + 1,
+			Source:  bookmarkSourceLocal,
+		})
+		if nextID > bf.MaxBookmarkID {
+			bf.MaxBookmarkID = nextID
+		}
+	}
+	bf.Modified = now
+	if err := s.saveLocked(bf); err != nil {
+		return nil, err
+	}
+	return wireBookmarks(bf.Bookmarks), nil
+}
+
+// RemoveSubscription removes the feed subscription tags from a bookmark,
+// keeping the bookmark itself.
+func (s *BookmarkStore) RemoveSubscription(rawURL string) ([]Bookmark, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	bf, err := s.loadLocked()
+	if err != nil {
+		return nil, err
+	}
+	changed := false
+	for i := range bf.Bookmarks {
+		rec := &bf.Bookmarks[i]
+		if rec.URL != rawURL {
+			continue
+		}
+		var keep []string
+		for _, tag := range strings.Fields(rec.Tags) {
+			isFeedTag := false
+			for _, flag := range feedTagFlags {
+				if tag == flag {
+					isFeedTag = true
+					break
+				}
+			}
+			if !isFeedTag {
+				keep = append(keep, tag)
+			}
+		}
+		rec.Tags = strings.Join(keep, " ")
+		changed = true
+	}
+	if changed {
+		bf.Modified = time.Now().Unix()
+		if err := s.saveLocked(bf); err != nil {
+			return nil, err
+		}
+	}
+	return wireBookmarks(bf.Bookmarks), nil
+}
+
 // AddFolder creates a new folder (empty URL record) at top level or inside an
 // existing folder, with a fresh ID and order at the end of its siblings.
 func (s *BookmarkStore) AddFolder(title string, parentID uint32) ([]Bookmark, error) {

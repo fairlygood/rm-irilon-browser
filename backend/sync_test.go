@@ -1275,3 +1275,162 @@ func TestBookmarkStoreAddFolder(t *testing.T) {
 		t.Errorf("nested folder not stored correctly: %+v", recs)
 	}
 }
+
+func TestFeedSubscriptionTags(t *testing.T) {
+	setupHome(t)
+	sm, _ := NewSettingsManager()
+	cm, _ := NewCertificateManager()
+	bm, err := NewBookmarkStore(cm.certDir, sm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := bm.SetSubscription("gemini://gemlog.example/index.gmi", "My Gemlog", "headings", true)
+	if err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	var got *Bookmark
+	for i := range list {
+		if list[i].URL == "gemini://gemlog.example/index.gmi" {
+			got = &list[i]
+		}
+	}
+	if got == nil || !hasTag(got.Tags, ".subscribed") || !hasTag(got.Tags, ".headings") || !hasTag(got.Tags, ".ignoreweb") {
+		t.Fatalf("subscription bookmark = %+v", got)
+	}
+	if got.Title != "My Gemlog" {
+		t.Errorf("title = %q", got.Title)
+	}
+	// Re-subscribing with a different type replaces the type tag.
+	if _, err := bm.SetSubscription("gemini://gemlog.example/index.gmi", "My Gemlog", "tinylog", false); err != nil {
+		t.Fatal(err)
+	}
+	recs, _, _, _, _ := bm.Snapshot()
+	for _, r := range recs {
+		if r.URL == "gemini://gemlog.example/index.gmi" {
+			if !hasTag(r.Tags, ".tinylog") || hasTag(r.Tags, ".headings") || hasTag(r.Tags, ".ignoreweb") {
+				t.Errorf("re-subscribe tags = %q", r.Tags)
+			}
+		}
+	}
+	if _, err := bm.RemoveSubscription("gemini://gemlog.example/index.gmi"); err != nil {
+		t.Fatal(err)
+	}
+	recs, _, _, _, _ = bm.Snapshot()
+	found := false
+	for _, r := range recs {
+		if r.URL == "gemini://gemlog.example/index.gmi" {
+			found = true
+			if hasTag(r.Tags, ".subscribed") || hasTag(r.Tags, ".tinylog") {
+				t.Errorf("unsubscribe left feed tags = %q", r.Tags)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("unsubscribe deleted the bookmark")
+	}
+}
+
+func TestFeedParsers(t *testing.T) {
+	gemini := []byte("# My Gemlog\n\n=> post1.gmi 2025-01-02 First Post\n=> https://web.example/a 2025-01-03 Web Thing\n=> post2.gmi 2025-02-10 — Second Post\nNot a link\n")
+	entries := parseGeminiFeed("gemini://gemlog.example/index.gmi", gemini, false, nil)
+	if len(entries) != 3 {
+		t.Fatalf("gemini entries = %+v", entries)
+	}
+	if entries[0].URL != "gemini://gemlog.example/post1.gmi" || entries[0].Title != "First Post" {
+		t.Errorf("entry 0 = %+v", entries[0])
+	}
+	if entries[2].Title != "Second Post" {
+		t.Errorf("en-dash trim failed: %q", entries[2].Title)
+	}
+	ignored := parseGeminiFeed("gemini://gemlog.example/index.gmi", gemini, true, nil)
+	if len(ignored) != 2 {
+		t.Errorf("ignoreWeb entries = %+v", ignored)
+	}
+
+	headingsPage := "# Title\n\n## 2025-01-01 First thought\nbody\n## Second thought\n```\n# not a heading\n```\n"
+	heads := parseHeadingsFeed("gemini://single.example/page.gmi", []byte(headingsPage), nil)
+	if len(heads) != 3 {
+		t.Fatalf("headings entries = %+v", heads)
+	}
+	if !heads[0].IsHeading || heads[0].URL != "gemini://single.example/page.gmi#Title" {
+		t.Errorf("heading entry 0 = %+v", heads[0])
+	}
+
+	tinylog := "# My Log\n\n## 2025-03-01\nHello from the tinylog.\n\n## 2025-03-02 10:30\nSecond entry here.\n"
+	tiny := parseTinylogFeed("gemini://tiny.example/log.gmi", []byte(tinylog), nil)
+	if len(tiny) != 2 || !tiny[0].IsTinylog {
+		t.Fatalf("tinylog entries = %+v", tiny)
+	}
+	if tiny[0].Title != "Hello from the tinylog." {
+		t.Errorf("tinylog title = %q", tiny[0].Title)
+	}
+}
+
+func TestFeedRefreshAgainstGeminiServer(t *testing.T) {
+	setupHome(t)
+	id := makeTestIdentity(t, "feed.example", 1, time.Now().Add(time.Hour))
+	cert, err := tls.X509KeyPair(id.certPEM, id.keyPEM)
+	if err != nil {
+		t.Fatalf("keypair: %v", err)
+	}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS13,
+	})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 512)
+				_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+				_, _ = c.Read(buf)
+				_, _ = c.Write([]byte("20 text/gemini\r\n# Feed\r\n\r\n=> post1.gmi 2026-01-02 First\r\n=> post2.gmi 2026-01-03 Second\r\n"))
+			}(conn)
+		}
+	}()
+	sm, _ := NewSettingsManager()
+	cm, _ := NewCertificateManager()
+	bm, err := NewBookmarkStore(cm.certDir, sm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedURL := "gemini://" + ln.Addr().String() + "/index.gmi"
+	if _, err := bm.SetSubscription(feedURL, "Local Feed", "gemini", false); err != nil {
+		t.Fatal(err)
+	}
+	backend := &GeminiBackend{
+		certificateManager: cm,
+		settingsManager:    sm,
+		knownHosts:         NewKnownHosts(filepath.Join(cm.certDir, "known_hosts.json")),
+		bypassedURLs:       map[string]bool{},
+	}
+	fm := NewFeedManager(backend, bm, cm.certDir)
+	fm.Refresh()
+	list := fm.List()
+	if len(list.Feeds) != 1 || list.Feeds[0].Total != 2 || list.TotalUnread != 2 {
+		t.Fatalf("after refresh: %+v", list)
+	}
+	if list.Feeds[0].Error != "" {
+		t.Fatalf("feed error: %q", list.Feeds[0].Error)
+	}
+	entries := fm.Entries(list.Feeds[0].ID)
+	if len(entries.Entries) != 2 || !entries.Entries[0].Unread {
+		t.Fatalf("entries: %+v", entries)
+	}
+	fm.MarkRead(list.Feeds[0].ID, "gemini://"+ln.Addr().String()+"/post1.gmi", false)
+	if got := fm.List().TotalUnread; got != 1 {
+		t.Errorf("unread after marking one read = %d, want 1", got)
+	}
+	fm.MarkRead(list.Feeds[0].ID, "", true)
+	if got := fm.List().TotalUnread; got != 0 {
+		t.Errorf("unread after mark all read = %d, want 0", got)
+	}
+}
