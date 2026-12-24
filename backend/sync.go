@@ -38,6 +38,8 @@ const (
 	maxSyncArchiveEntries = 64
 	syncRequestTimeout    = 60 * time.Second
 	syncDialTimeout       = 20 * time.Second
+	syncLogFileName       = "sync.log"
+	maxSyncLogSize        = 128 * 1024
 )
 
 // SyncState is persisted in <config>/irilon/sync/state.json.
@@ -66,6 +68,7 @@ type SyncStatus struct {
 	IdentityError       string    `json:"identityError,omitempty"`
 	Syncing             bool      `json:"syncing"`
 	State               SyncState `json:"state"`
+	LogPath             string    `json:"logPath,omitempty"`
 }
 
 // SyncManager implements the Lagrange sync client (read-only pull of the full
@@ -77,6 +80,7 @@ type SyncManager struct {
 	certManager     *CertificateManager
 	knownHosts      *KnownHosts
 	mu              sync.Mutex
+	logMu           sync.Mutex
 	syncing         atomic.Bool
 }
 
@@ -100,6 +104,39 @@ func (sm *SyncManager) syncDir() string {
 
 func (sm *SyncManager) statePath() string {
 	return filepath.Join(sm.syncDir(), "state.json")
+}
+
+func (sm *SyncManager) logPath() string {
+	return filepath.Join(sm.syncDir(), syncLogFileName)
+}
+
+// logf appends a timestamped line to sync.log. The log is capped so it cannot
+// grow without bound on the tablet; it never contains key material, plaintext
+// archive contents or bookmark data.
+func (sm *SyncManager) logf(format string, args ...interface{}) {
+	sm.logMu.Lock()
+	defer sm.logMu.Unlock()
+	dir := sm.syncDir()
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return
+	}
+	path := sm.logPath()
+	if info, err := os.Stat(path); err == nil && info.Size() > maxSyncLogSize {
+		if data, err := os.ReadFile(path); err == nil {
+			cut := len(data) - maxSyncLogSize/2
+			if nl := bytes.IndexByte(data[cut:], '\n'); nl >= 0 {
+				cut += nl + 1
+			}
+			_ = writeFileAtomic(path, data[cut:], 0600)
+		}
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	line := fmt.Sprintf("%s [sync] %s\n", time.Now().UTC().Format(time.RFC3339), fmt.Sprintf(format, args...))
+	_, _ = f.WriteString(line)
 }
 
 func sha256Hex(data []byte) string {
@@ -951,6 +988,7 @@ func (sm *SyncManager) Status() SyncStatus {
 		}
 	}
 	status.State = sm.loadState()
+	status.LogPath = sm.logPath()
 	return status
 }
 
@@ -963,6 +1001,8 @@ func (sm *SyncManager) Sync() (SyncStatus, error) {
 	err := sm.syncOnce()
 	sm.mu.Unlock()
 	if err != nil {
+		sm.logf("FAILED: %v", err)
+		logError("sync failed: %v", err)
 		st := sm.loadState()
 		st.LastError = err.Error()
 		if saveErr := sm.saveState(st); saveErr != nil {
@@ -993,13 +1033,18 @@ func (sm *SyncManager) syncOnce() error {
 	baseGen := st.Generation
 	if st.Server != server || st.IdentityFingerprint != id.fingerprint {
 		// Different account or server: the old generation is meaningless.
+		if st.Server != "" || st.IdentityFingerprint != "" {
+			sm.logf("account/server changed: resetting generation (was %d)", baseGen)
+		}
 		baseGen = 0
 	}
+	sm.logf("start: server=%s identity=%s known_generation=%d", server, id.fingerprint[:16], baseGen)
 	unchanged, newGen, wire, err := syncFetchData(server, id, sm.knownHosts, baseGen)
 	if err != nil {
 		return err
 	}
 	if unchanged {
+		sm.logf("up to date (generation %d)", baseGen)
 		st.Server = server
 		st.IdentityFingerprint = id.fingerprint
 		st.LastSync = time.Now().UTC().Format(time.RFC3339)
@@ -1011,6 +1056,7 @@ func (sm *SyncManager) syncOnce() error {
 	}
 	if newGen == 0 && len(wire) == 0 {
 		// Account exists on the server but nothing has been uploaded yet.
+		sm.logf("server has no data yet (generation 0)")
 		st.Server = server
 		st.IdentityFingerprint = id.fingerprint
 		st.Generation = 0
@@ -1018,6 +1064,7 @@ func (sm *SyncManager) syncOnce() error {
 		st.LastError = ""
 		return sm.saveState(st)
 	}
+	sm.logf("downloaded generation %d (%d bytes encrypted)", newGen, len(wire))
 	plain, err := decryptSyncData(wire, id.seed)
 	if err != nil {
 		return err
@@ -1027,6 +1074,8 @@ func (sm *SyncManager) syncOnce() error {
 		return err
 	}
 	// Everything above was validated before touching local data (safeguard).
+	sm.logf("archive format %d: %d files, %d bookmarks, %d identities, max bookmark id %d",
+		archive.Format, len(archive.Entries), len(archive.Bookmarks), len(archive.Identities), archive.MaxBookmarkID)
 	imported := sm.importSyncIdentities(archive.Identities)
 	if err := sm.storeArchive(archive, plain, newGen, server, id.fingerprint); err != nil {
 		return fmt.Errorf("failed to store sync archive: %v", err)
@@ -1044,8 +1093,10 @@ func (sm *SyncManager) syncOnce() error {
 		return saveErr
 	}
 	if imported != len(archive.Identities) {
+		sm.logf("WARNING: imported %d of %d identities (see stderr for details)", imported, len(archive.Identities))
 		logError("sync: imported %d of %d identities", imported, len(archive.Identities))
 	}
+	sm.logf("done: generation %d stored, bookmarks=%d identities=%d", newGen, archive.MaxBookmarkID, imported)
 	return nil
 }
 

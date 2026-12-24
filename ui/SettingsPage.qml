@@ -1063,6 +1063,16 @@ Rectangle {
                             width: parent.width
                             lineHeight: 1.3
                         }
+
+                        Text {
+                            visible: !!(settingsPage.syncStatus && settingsPage.syncStatus.logPath)
+                            text: "Log: " + ((settingsPage.syncStatus && settingsPage.syncStatus.logPath) || "")
+                            font.family: "Maple Mono"
+                            font.pixelSize: Math.round(10 * scaleFactor)
+                            color: "#666666"
+                            wrapMode: Text.WrapAnywhere
+                            width: parent.width
+                        }
                     }
                 }
 
