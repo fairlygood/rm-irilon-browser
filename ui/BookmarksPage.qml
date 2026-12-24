@@ -215,21 +215,31 @@ Rectangle {
                 Repeater {
                     model: bookmarkModel
 
-                    delegate: BookmarkItem {
+                    delegate: Item {
+                        id: bookmarkRow
                         width: bookmarksPage.width - 40 * bookmarksPage.scaleFactor
-                        scaleFactor: bookmarksPage.scaleFactor
-                        depth: model.depth
-                        bookmarkId: model.bmId
-                        bookmarkTitle: model.title
-                        bookmarkUrl: model.url
-                        isFolder: model.isFolder
-                        expanded: model.expanded
-                        childCount: model.childCount
-                        folderKey: model.folderKey
+                        height: bookmarkItem.height
 
-                        onOpenClicked: (u) => bookmarksPage.openBookmark(u)
-                        onDeleteClicked: (ref) => bookmarksPage.deleteBookmark(ref)
-                        onToggleClicked: (key) => bookmarksPage.toggleFolder(key)
+                        // Indent the whole row (card, text and button) per depth so
+                        // folder hierarchy is visually obvious.
+                        BookmarkItem {
+                            id: bookmarkItem
+                            x: model.depth * 28 * bookmarksPage.scaleFactor
+                            width: bookmarkRow.width - x
+                            scaleFactor: bookmarksPage.scaleFactor
+                            depth: model.depth
+                            bookmarkId: model.bmId
+                            bookmarkTitle: model.title
+                            bookmarkUrl: model.url
+                            isFolder: model.isFolder
+                            expanded: model.expanded
+                            childCount: model.childCount
+                            folderKey: model.folderKey
+
+                            onOpenClicked: (u) => bookmarksPage.openBookmark(u)
+                            onDeleteClicked: (ref) => bookmarksPage.deleteBookmark(ref)
+                            onToggleClicked: (key) => bookmarksPage.toggleFolder(key)
+                        }
                     }
                 }
             }
