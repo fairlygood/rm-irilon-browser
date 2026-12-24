@@ -289,15 +289,32 @@ Rectangle {
             }
         }
 
-        // Content (feed list / entries)
-        ScrollView {
+        // Content (feed list / entries): tuned Flickable + ScreenModeItem for
+        // smooth e-ink scrolling, same as the page reader.
+        ScreenModeItem {
+            id: feedsMode
             visible: !feedsPage.viewingEntry
             Layout.fillWidth: true
             Layout.fillHeight: true
-            clip: true
+            mode: (feedsFlick.moving || feedsFlick.flicking)
+                  ? ScreenModeItem.Animation
+                  : ScreenModeItem.Content
+
+            Flickable {
+                id: feedsFlick
+                anchors.fill: parent
+                clip: true
+                interactive: true
+                flickableDirection: Flickable.VerticalFlick
+                boundsBehavior: Flickable.StopAtBounds
+                flickDeceleration: 2500
+                maximumFlickVelocity: 2500
+                contentWidth: width
+                contentHeight: feedsList.height
 
             Column {
-                width: feedsPage.width
+                id: feedsList
+                width: feedsFlick.width
                 spacing: 8 * scaleFactor
                 leftPadding: 20 * scaleFactor
                 rightPadding: 20 * scaleFactor
@@ -451,6 +468,7 @@ Rectangle {
                         }
                     }
                 }
+            }
             }
         }
 

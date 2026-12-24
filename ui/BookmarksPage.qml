@@ -1,6 +1,7 @@
 import QtQuick 2.15
 import QtQuick.Controls 2.15
 import QtQuick.Layouts 1.15
+import xofm.libs.epaper 1.0 // xochitl's e-ink refresh-mode helper (stubbed on PC)
 
 Rectangle {
     id: bookmarksPage
@@ -278,15 +279,32 @@ Rectangle {
             }
         }
 
-        // Bookmarks list
-        ScrollView {
+        // Bookmarks list: interactive Flickable wrapped in ScreenModeItem so
+        // e-ink uses fast partial updates while dragging and a full repaint
+        // once settled; StopAtBounds avoids rubber-band overscroll.
+        ScreenModeItem {
+            id: bookmarksMode
             Layout.fillWidth: true
             Layout.fillHeight: true
-            clip: true
+            mode: (bookmarksFlick.moving || bookmarksFlick.flicking)
+                  ? ScreenModeItem.Animation
+                  : ScreenModeItem.Content
+
+            Flickable {
+                id: bookmarksFlick
+                anchors.fill: parent
+                clip: true
+                interactive: true
+                flickableDirection: Flickable.VerticalFlick
+                boundsBehavior: Flickable.StopAtBounds
+                flickDeceleration: 2500
+                maximumFlickVelocity: 2500
+                contentWidth: width
+                contentHeight: bookmarksList.height
 
             Column {
                 id: bookmarksList
-                width: bookmarksPage.width
+                width: bookmarksFlick.width
                 spacing: 8 * scaleFactor
                 leftPadding: 20 * scaleFactor
                 rightPadding: 20 * scaleFactor
@@ -341,6 +359,7 @@ Rectangle {
                         }
                     }
                 }
+            }
             }
         }
     }
