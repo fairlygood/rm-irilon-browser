@@ -365,7 +365,7 @@ Rectangle {
                         if (response.success && response.settings !== undefined) {
                             settingsLoaded = true
                             // Update settings in main
-                            homepageUrl = response.settings.homepage
+                            homepageUrl = response.settings.homepage || ""
                             globalTextSize = response.settings.textSize
                             globalPadding = response.settings.padding
                             // Ignore scaleFactor as it's a frontend-only property

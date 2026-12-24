@@ -14,6 +14,9 @@ Rectangle {
     property int totalSites: 0
     property int totalFolders: 0
     property var syncStatus: ({})
+    property bool syncPending: false
+    property string syncNotice: ""
+    property bool syncNoticeError: false
 
     // Signals
     signal backClicked()
@@ -25,6 +28,40 @@ Rectangle {
 
     function updateSyncStatus(status) {
         syncStatus = status || ({})
+        if (!syncPending) return
+        var st = syncStatus || ({})
+        if (st.syncing === true) return
+        syncPending = false
+        var state = st.state || ({})
+        if ((state.lastError && state.lastError.length > 0) ||
+                (st.untrustedFingerprint && st.untrustedFingerprint.length > 0)) {
+            syncNotice = "Sync failed"
+            syncNoticeError = true
+            syncNoticeTimer.stop()
+        } else {
+            syncNotice = "Synced"
+            syncNoticeError = false
+            syncNoticeTimer.restart()
+        }
+    }
+
+    function beginSync() {
+        if (syncPending) return
+        syncPending = true
+        syncNotice = "Syncing..."
+        syncNoticeError = false
+        syncNoticeTimer.stop()
+        syncNow()
+    }
+
+    Timer {
+        id: syncNoticeTimer
+        interval: 3500
+        repeat: false
+        onTriggered: {
+            bookmarksPage.syncNotice = ""
+            bookmarksPage.syncNoticeError = false
+        }
     }
 
     function syncConfigured() {
@@ -200,11 +237,16 @@ Rectangle {
                 }
 
                 Text {
-                    text: totalSites + (totalSites === 1 ? " site" : " sites")
-                          + (totalFolders > 0 ? " · " + totalFolders + (totalFolders === 1 ? " folder" : " folders") : "")
+                    text: bookmarksPage.syncNotice !== ""
+                          ? bookmarksPage.syncNotice
+                          : (totalSites + (totalSites === 1 ? " site" : " sites")
+                             + (totalFolders > 0 ? " · " + totalFolders + (totalFolders === 1 ? " folder" : " folders") : ""))
                     font.family: "Maple Mono"
                     font.pixelSize: Math.round(12 * scaleFactor)
-                    color: "#555555"
+                    font.bold: bookmarksPage.syncNotice !== ""
+                    color: bookmarksPage.syncNotice !== ""
+                           ? (bookmarksPage.syncNoticeError ? "#b00000" : "#000000")
+                           : "#555555"
                     Layout.alignment: Qt.AlignVCenter
                 }
 
@@ -254,7 +296,7 @@ Rectangle {
 
                 Button {
                     id: syncButton
-                    enabled: bookmarksPage.syncConfigured() &&
+                    enabled: bookmarksPage.syncConfigured() && !bookmarksPage.syncPending &&
                              !(bookmarksPage.syncStatus && bookmarksPage.syncStatus.syncing === true)
                     opacity: enabled ? 1.0 : 0.35
                     Layout.preferredWidth: 36 * scaleFactor
@@ -266,7 +308,7 @@ Rectangle {
                         border.color: "#000000"
                         border.width: 2
                     }
-                    onClicked: bookmarksPage.syncNow()
+                    onClicked: bookmarksPage.beginSync()
                     contentItem: Image {
                         anchors.centerIn: parent
                         width: 16 * scaleFactor

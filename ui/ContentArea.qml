@@ -171,7 +171,7 @@ Rectangle {
             syncNowRequested()
         }
         onTrustSyncServer: {
-            trustSyncServer()
+            contentArea.trustSyncServer()
         }
     }
 
