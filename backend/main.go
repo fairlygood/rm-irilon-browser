@@ -41,6 +41,7 @@ const (
 	BOOKMARK_ADD      = 201
 	BOOKMARK_REMOVE   = 202
 	BOOKMARK_LIST     = 203
+	BOOKMARK_UPDATE   = 204 // edit title / move to another folder
 	BOOKMARK_RESPONSE = 301
 
 	// Input message types
@@ -1184,6 +1185,8 @@ func (b *GeminiBackend) HandleMessage(replier *BackendReplier, message Message) 
 		b.handleRemoveBookmark(replier, message.Content)
 	case BOOKMARK_LIST:
 		b.handleListBookmarks(replier)
+	case BOOKMARK_UPDATE:
+		b.handleUpdateBookmark(replier, message.Content)
 	case CERTIFICATE_LIST:
 		b.handleListCertificates(replier)
 	case CERTIFICATE_GENERATE:
@@ -1285,6 +1288,32 @@ func (b *GeminiBackend) handleRemoveBookmark(replier *BackendReplier, content st
 	} else {
 		bookmarks, err = b.bookmarkStore.RemoveByURL(trimmed)
 	}
+	if err != nil {
+		b.sendBookmarkResponse(replier, BookmarkResponse{
+			Success: false,
+			Error:   err.Error(),
+		})
+		return
+	}
+	b.sendBookmarkResponse(replier, BookmarkResponse{Success: true, Bookmarks: bookmarks})
+}
+
+// handleUpdateBookmark changes a bookmark's title and/or moves it to another
+// folder (parent 0 = top level).
+func (b *GeminiBackend) handleUpdateBookmark(replier *BackendReplier, content string) {
+	var req struct {
+		ID     uint32 `json:"id"`
+		Title  string `json:"title"`
+		Parent uint32 `json:"parent"`
+	}
+	if err := json.Unmarshal([]byte(content), &req); err != nil {
+		b.sendBookmarkResponse(replier, BookmarkResponse{
+			Success: false,
+			Error:   fmt.Sprintf("Failed to parse bookmark edit: %v", err),
+		})
+		return
+	}
+	bookmarks, err := b.bookmarkStore.Update(req.ID, req.Title, req.Parent)
 	if err != nil {
 		b.sendBookmarkResponse(replier, BookmarkResponse{
 			Success: false,

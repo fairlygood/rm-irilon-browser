@@ -15,7 +15,7 @@ Rectangle {
 
     // Signals
     signal backClicked()
-    signal deleteBookmark(string ref)
+    signal editBookmarkRequested(var bookmark)
     signal openBookmark(string url)
 
     function unloading() {
@@ -103,6 +103,22 @@ Rectangle {
             })
             if (isFolder && expanded)
                 appendLevel(children, String(rec.id), depth + 1)
+        }
+    }
+
+    function requestEdit(id) {
+        for (var i = 0; i < bookmarks.length; i++) {
+            if (bookmarks[i].id === id) {
+                var rec = bookmarks[i]
+                editBookmarkRequested({
+                    "id": rec.id || 0,
+                    "title": rec.title || "",
+                    "url": rec.url || "",
+                    "isFolder": rec.isFolder === true || !rec.url,
+                    "parent": rec.parent || 0
+                })
+                return
+            }
         }
     }
 
@@ -237,7 +253,7 @@ Rectangle {
                             folderKey: model.folderKey
 
                             onOpenClicked: (u) => bookmarksPage.openBookmark(u)
-                            onDeleteClicked: (ref) => bookmarksPage.deleteBookmark(ref)
+                            onEditClicked: (id) => bookmarksPage.requestEdit(id)
                             onToggleClicked: (key) => bookmarksPage.toggleFolder(key)
                         }
                     }

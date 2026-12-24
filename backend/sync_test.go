@@ -662,3 +662,66 @@ func TestBookmarkStoreFolderRemoval(t *testing.T) {
 		t.Errorf("unrelated bookmark removed")
 	}
 }
+
+func TestBookmarkStoreUpdate(t *testing.T) {
+	setupHome(t)
+	sm, err := NewSettingsManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm, err := NewCertificateManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bm, err := NewBookmarkStore(cm.certDir, sm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := []BookmarkRecord{
+		{ID: 10, Title: "Folder A"},
+		{ID: 11, Title: "Folder B"},
+		{ID: 12, Title: "Child B", Parent: 11},
+		{ID: 13, URL: "gemini://x.example/", Title: "X"},
+		{ID: 14, URL: "gemini://y.example/", Title: "Y"},
+	}
+	if _, err := bm.ReplaceSynced(remote, 13, 0); err != nil {
+		t.Fatal(err)
+	}
+	// Rename + move into Folder A.
+	list, err := bm.Update(13, "Renamed X", 10)
+	if err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	var got *Bookmark
+	for i := range list {
+		if list[i].ID == 13 {
+			got = &list[i]
+		}
+	}
+	if got == nil || got.Title != "Renamed X" || got.Parent != 10 || got.Order == 0 {
+		t.Errorf("update result = %+v", got)
+	}
+	// Move back to top level; title kept.
+	list, err = bm.Update(13, "Renamed X", 0)
+	if err != nil {
+		t.Fatalf("move to root: %v", err)
+	}
+	for _, b := range list {
+		if b.ID == 13 && b.Parent != 0 {
+			t.Errorf("not moved to root: %+v", b)
+		}
+	}
+	// Safeguards: empty title, missing id, non-folder target, cycle.
+	if _, err := bm.Update(13, "  ", 0); err == nil {
+		t.Errorf("empty title accepted")
+	}
+	if _, err := bm.Update(999, "Nope", 0); err == nil {
+		t.Errorf("missing id accepted")
+	}
+	if _, err := bm.Update(11, "Folder B", 14); err == nil {
+		t.Errorf("move into non-folder accepted")
+	}
+	if _, err := bm.Update(11, "Folder B", 12); err == nil {
+		t.Errorf("cycle move accepted")
+	}
+}

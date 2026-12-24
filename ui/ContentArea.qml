@@ -29,6 +29,7 @@ Rectangle {
     signal deleteBookmarkRequested(string url)
     signal syncStatusRequested()
     signal syncNowRequested()
+    signal editBookmarkRequested(var bookmark)
 
     function unloading() {
     }
@@ -155,8 +156,8 @@ Rectangle {
         bookmarks: contentArea.bookmarks
 
         onBackClicked: browserWindow.showBookmarksPage = false
-        onDeleteBookmark: (url) => {
-            deleteBookmarkRequested(url)
+        onEditBookmarkRequested: (bookmark) => {
+            contentArea.editBookmarkRequested(bookmark)
         }
         onOpenBookmark: (url) => {
             // An http(s) bookmark still needs a configured proxy; if it is

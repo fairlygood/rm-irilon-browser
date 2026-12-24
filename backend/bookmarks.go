@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -246,6 +247,79 @@ func (s *BookmarkStore) RemoveByURL(rawURL string) ([]Bookmark, error) {
 		kept = append(kept, rec)
 	}
 	bf.Bookmarks = kept
+	if err := s.saveLocked(bf); err != nil {
+		return nil, err
+	}
+	return wireBookmarks(bf.Bookmarks), nil
+}
+
+// Update changes a record's title and/or parent folder (0 = top level). The
+// target must be an existing folder and cannot be the record itself or one of
+// its descendants (cycle safeguard). Moving appends the record to the end of
+// its new folder via a fresh order value.
+func (s *BookmarkStore) Update(id uint32, title string, parentID uint32) ([]Bookmark, error) {
+	if id == 0 {
+		return nil, fmt.Errorf("bookmark ID is required")
+	}
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return nil, fmt.Errorf("title cannot be empty")
+	}
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	bf, err := s.loadLocked()
+	if err != nil {
+		return nil, err
+	}
+	idx := -1
+	byID := make(map[uint32]BookmarkRecord, len(bf.Bookmarks))
+	for i, rec := range bf.Bookmarks {
+		byID[rec.ID] = rec
+		if rec.ID == id {
+			idx = i
+		}
+	}
+	if idx < 0 {
+		return nil, fmt.Errorf("bookmark not found")
+	}
+	if parentID == id {
+		return nil, fmt.Errorf("cannot move a bookmark into itself")
+	}
+	if parentID != 0 {
+		target, ok := byID[parentID]
+		if !ok {
+			return nil, fmt.Errorf("destination folder not found")
+		}
+		if target.URL != "" {
+			return nil, fmt.Errorf("destination is not a folder")
+		}
+		cur := target
+		for steps := 0; steps < len(bf.Bookmarks)+1; steps++ {
+			if cur.Parent == 0 {
+				break
+			}
+			if cur.Parent == id {
+				return nil, fmt.Errorf("cannot move a folder into its own subfolder")
+			}
+			next, ok := byID[cur.Parent]
+			if !ok {
+				break
+			}
+			cur = next
+		}
+	}
+	rec := &bf.Bookmarks[idx]
+	rec.Title = title
+	if rec.Parent != parentID {
+		var maxOrder int32
+		for _, other := range bf.Bookmarks {
+			if other.ID != id && other.Parent == parentID && other.Order > maxOrder {
+				maxOrder = other.Order
+			}
+		}
+		rec.Parent = parentID
+		rec.Order = maxOrder + 1
+	}
 	if err := s.saveLocked(bf); err != nil {
 		return nil, err
 	}

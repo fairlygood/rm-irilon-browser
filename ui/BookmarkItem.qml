@@ -23,14 +23,14 @@ Rectangle {
     property string folderKey: ""
 
     signal openClicked(string url)
-    signal deleteClicked(string ref)
+    signal editClicked(int bookmarkId)
     signal toggleClicked(string key)
 
     MouseArea {
         anchors.left: parent.left
         anchors.top: parent.top
         anchors.bottom: parent.bottom
-        anchors.right: deleteButton.left
+        anchors.right: editButton.left
         onClicked: {
             if (bookmarkItem.isFolder)
                 bookmarkItem.toggleClicked(bookmarkItem.folderKey)
@@ -88,7 +88,7 @@ Rectangle {
     }
 
     Rectangle {
-        id: deleteButton
+        id: editButton
         width: 38 * scaleFactor
         height: 38 * scaleFactor
         anchors.right: parent.right
@@ -103,19 +103,14 @@ Rectangle {
             anchors.centerIn: parent
             width: 16 * scaleFactor
             height: 16 * scaleFactor
-            source: "qrc:/ui/trash.svg"
+            source: "qrc:/ui/edit.svg"
             fillMode: Image.PreserveAspectFit
             opacity: 0.75
         }
 
         MouseArea {
             anchors.fill: parent
-            onClicked: {
-                if (bookmarkItem.isFolder)
-                    bookmarkItem.deleteClicked(JSON.stringify({"id": bookmarkItem.bookmarkId}))
-                else
-                    bookmarkItem.deleteClicked(bookmarkItem.bookmarkUrl)
-            }
+            onClicked: bookmarkItem.editClicked(bookmarkItem.bookmarkId)
         }
     }
 }

@@ -144,6 +144,7 @@ Rectangle {
     signal pageInfoRequested()
     signal syncStatusRequested()
     signal syncNowRequested()
+    signal editBookmarkRequested(var bookmark)
 
     function unloading() {
     }
@@ -276,6 +277,9 @@ Rectangle {
             onDeleteBookmarkRequested: (url) => {
                 // Send to backend to delete the bookmark
                 endpoint.sendMessage(202, url) // BOOKMARK_REMOVE
+            }
+            onEditBookmarkRequested: (bookmark) => {
+                browserWindow.editBookmarkRequested(bookmark)
             }
             onCertificateListRequested: {
                 listCertificatesRequested()

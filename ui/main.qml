@@ -475,6 +475,9 @@ Rectangle {
         onSyncNowRequested: {
             endpoint.sendMessage(903, "{}") // SYNC_NOW
         }
+        onEditBookmarkRequested: (bookmark) => {
+            bookmarkEditDialog.openFor(bookmark, mainWindow.bookmarks)
+        }
 
         Component.onCompleted: {
         }
@@ -688,6 +691,20 @@ Rectangle {
             if (url) {
                 mainWindow.navigate(url, "new")
             }
+        }
+    }
+
+    // Bookmark edit dialog (title, folder move, delete)
+    BookmarkEditDialog {
+        id: bookmarkEditDialog
+        scaleFactor: parent.scaleFactor
+        visible: false
+
+        onSaveRequested: (payload) => {
+            endpoint.sendMessage(204, JSON.stringify(payload)) // BOOKMARK_UPDATE
+        }
+        onDeleteRequested: (payload) => {
+            endpoint.sendMessage(202, JSON.stringify(payload)) // BOOKMARK_REMOVE by id
         }
     }
 
