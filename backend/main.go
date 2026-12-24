@@ -88,6 +88,7 @@ const (
 	SYNC_STATUS_RESPONSE = 902 // Backend sends sync status
 	SYNC_NOW             = 903 // Frontend asks to run a sync immediately
 	SYNC_RESPONSE        = 904 // Backend reports sync result + status
+	SYNC_TRUST_SERVER    = 905 // Frontend trusts the pending sync server fingerprint
 
 	// Inline image message types
 	INLINE_IMAGE_REQUEST  = 150 // Frontend requests inline image fetch
@@ -492,6 +493,17 @@ func (kh *KnownHosts) save(hosts map[string]string) error {
 		return err
 	}
 	return writeFileAtomic(kh.path, data, 0600)
+}
+
+// Get returns the stored fingerprint for host, or "" when none is pinned.
+func (kh *KnownHosts) Get(host string) (string, error) {
+	if host == "" {
+		return "", fmt.Errorf("missing host")
+	}
+	kh.mutex.Lock()
+	defer kh.mutex.Unlock()
+	hosts := kh.load()
+	return hosts[host], nil
 }
 
 // Check verifies the presented fingerprint for host. The first fingerprint
@@ -1229,6 +1241,8 @@ func (b *GeminiBackend) HandleMessage(replier *BackendReplier, message Message) 
 		b.handleSyncStatus(replier)
 	case SYNC_NOW:
 		go b.handleSyncNow(replier)
+	case SYNC_TRUST_SERVER:
+		go b.handleSyncTrust(replier)
 	}
 }
 

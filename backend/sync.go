@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -69,6 +70,9 @@ type SyncStatus struct {
 	Syncing             bool      `json:"syncing"`
 	State               SyncState `json:"state"`
 	LogPath             string    `json:"logPath,omitempty"`
+	// Set when the sync server certificate has no pinned fingerprint yet (or
+	// differs); the UI asks the user to trust it explicitly.
+	UntrustedFingerprint string `json:"untrustedFingerprint,omitempty"`
 }
 
 // SyncManager implements the Lagrange sync client (read-only pull of the full
@@ -81,6 +85,9 @@ type SyncManager struct {
 	knownHosts      *KnownHosts
 	mu              sync.Mutex
 	logMu           sync.Mutex
+	pendingMu       sync.Mutex
+	pendingPinKey   string
+	pendingFP       string
 	syncing         atomic.Bool
 }
 
@@ -161,6 +168,12 @@ func loadSyncIdentity(path string) (*syncIdentity, error) {
 			return nil, fmt.Errorf("identity file not found: %s", path)
 		}
 		return nil, fmt.Errorf("failed to read identity file: %v", err)
+	}
+	if info, statErr := os.Stat(path); statErr == nil {
+		if perm := info.Mode().Perm(); perm&0077 != 0 {
+			logError("sync identity %s has permissions %o; tightening to 0600", path, perm)
+			_ = os.Chmod(path, 0600)
+		}
 	}
 	var certPEM, keyPEM []byte
 	rest := raw
@@ -273,9 +286,19 @@ func readLineLimited(r *bufio.Reader, max int) (string, error) {
 // syncFetchData performs GET gemini://host[:port]<base>/data?<generation>.
 // It returns unchanged=true for status 40. The server certificate is pinned
 // on first use in KnownHosts (TOFU) and must be Ed25519 and in date.
+type syncUntrustedError struct {
+	PinKey      string
+	Fingerprint string
+}
+
+func (e *syncUntrustedError) Error() string {
+	return fmt.Sprintf("sync server certificate is not trusted (fingerprint %s)", e.Fingerprint)
+}
+
 // dialSyncServer connects with TLS 1.3, presents the sync identity, and
 // validates the server certificate: in date, Ed25519, and matched against the
-// TOFU pin in KnownHosts (first use pins it).
+// pinned fingerprint in KnownHosts. Unlike web browsing, an unknown server is
+// NOT auto-pinned here: the first sync must be trusted explicitly by the user.
 func dialSyncServer(serverURL string, id *syncIdentity, kh *KnownHosts) (conn *tls.Conn, host, port, basePath string, err error) {
 	host, port, basePath, err = parseSyncServer(serverURL)
 	if err != nil {
@@ -313,9 +336,18 @@ func dialSyncServer(serverURL string, id *syncIdentity, kh *KnownHosts) (conn *t
 	fp := sha256Hex(serverCert.Raw)
 	if kh != nil {
 		pinKey := "sync " + host + ":" + port
-		if err := kh.Check(pinKey, fp); err != nil {
+		stored, err := kh.Get(pinKey)
+		if err != nil {
 			c.Close()
 			return nil, "", "", "", fmt.Errorf("sync server certificate: %v", err)
+		}
+		if stored == "" {
+			c.Close()
+			return nil, "", "", "", &syncUntrustedError{PinKey: pinKey, Fingerprint: fp}
+		}
+		if stored != fp {
+			c.Close()
+			return nil, "", "", "", fmt.Errorf("sync server certificate: %v", &knownHostsError{Host: pinKey, Stored: stored, Presented: fp})
 		}
 	}
 	return c, host, port, basePath, nil
@@ -1003,6 +1035,9 @@ func (sm *SyncManager) Status() SyncStatus {
 	}
 	status.State = sm.loadState()
 	status.LogPath = sm.logPath()
+	sm.pendingMu.Lock()
+	status.UntrustedFingerprint = sm.pendingFP
+	sm.pendingMu.Unlock()
 	return status
 }
 
@@ -1017,14 +1052,70 @@ func (sm *SyncManager) Sync() (SyncStatus, error) {
 	if err != nil {
 		sm.logf("FAILED: %v", err)
 		logError("sync failed: %v", err)
+		sm.pendingMu.Lock()
+		sm.pendingPinKey = ""
+		sm.pendingFP = ""
+		var untrusted *syncUntrustedError
+		if errors.As(err, &untrusted) {
+			sm.pendingPinKey = untrusted.PinKey
+			sm.pendingFP = untrusted.Fingerprint
+		}
+		sm.pendingMu.Unlock()
 		st := sm.loadState()
 		st.LastError = err.Error()
 		if saveErr := sm.saveState(st); saveErr != nil {
 			logError("sync: saving error state: %v", saveErr)
 		}
+	} else {
+		sm.pendingMu.Lock()
+		sm.pendingPinKey = ""
+		sm.pendingFP = ""
+		sm.pendingMu.Unlock()
 	}
 	sm.syncing.Store(false)
 	return sm.Status(), err
+}
+
+// TrustPendingServer pins the fingerprint offered by the last untrusted sync
+// server so the next sync can proceed.
+func (sm *SyncManager) TrustPendingServer() error {
+	sm.pendingMu.Lock()
+	pinKey, fp := sm.pendingPinKey, sm.pendingFP
+	sm.pendingMu.Unlock()
+	if pinKey == "" || fp == "" {
+		return fmt.Errorf("no server certificate is waiting for trust")
+	}
+	if sm.knownHosts == nil {
+		return fmt.Errorf("known hosts store unavailable")
+	}
+	if err := sm.knownHosts.Trust(pinKey, fp); err != nil {
+		return err
+	}
+	sm.logf("user trusted sync server certificate %s for %s", fp[:16], pinKey)
+	sm.pendingMu.Lock()
+	sm.pendingPinKey = ""
+	sm.pendingFP = ""
+	sm.pendingMu.Unlock()
+	return nil
+}
+
+// backupBeforeApply keeps one previous copy of bookmarks.json and base.zip
+// so a mistaken deletion or bad merge can be rolled back by hand. Best effort:
+// a backup failure is logged but does not block the sync.
+func (sm *SyncManager) backupBeforeApply() {
+	copies := [][2]string{
+		{filepath.Join(sm.configDir, "bookmarks.json"), filepath.Join(sm.configDir, "bookmarks.json.prev")},
+		{filepath.Join(sm.syncDir(), "base.zip"), filepath.Join(sm.syncDir(), "base.zip.prev")},
+	}
+	for _, pair := range copies {
+		data, err := os.ReadFile(pair[0])
+		if err != nil {
+			continue
+		}
+		if err := writeFileAtomic(pair[1], data, 0600); err != nil {
+			logError("sync backup %s: %v", pair[1], err)
+		}
+	}
 }
 
 func (sm *SyncManager) loadBaseArchive() (*syncArchive, error) {
@@ -1225,6 +1316,7 @@ func (sm *SyncManager) syncOnce() error {
 			sm.logf("WARNING: imported %d of %d identities (see stderr for details)", imported, len(finalArchive.Identities))
 			logError("sync: imported %d of %d identities", imported, len(finalArchive.Identities))
 		}
+		sm.backupBeforeApply()
 		if sm.bookmarkStore != nil {
 			if _, err := sm.bookmarkStore.ApplySynced(merged, mergedMax, finalArchive.RecentFolder, mergedModified); err != nil {
 				return fmt.Errorf("failed to save synced bookmarks: %v", err)
@@ -1304,6 +1396,22 @@ func (b *GeminiBackend) handleSyncNow(replier *BackendReplier) {
 			b.sendBookmarkResponse(replier, BookmarkResponse{Success: true, Bookmarks: bookmarks})
 		}
 	}
+}
+
+// handleSyncTrust pins the pending server certificate, then runs a sync.
+func (b *GeminiBackend) handleSyncTrust(replier *BackendReplier) {
+	if b.syncManager == nil {
+		sendSyncStatus(replier, SYNC_RESPONSE, SyncStatus{})
+		return
+	}
+	if err := b.syncManager.TrustPendingServer(); err != nil {
+		status := b.syncManager.Status()
+		resp := syncResponseMessage{Success: false, Error: err.Error(), Status: status}
+		data, _ := json.Marshal(resp)
+		_ = replier.SendMessage(SYNC_RESPONSE, string(data))
+		return
+	}
+	b.handleSyncNow(replier)
 }
 
 // maybeAutoSync pulls once per app launch when sync is enabled and configured.

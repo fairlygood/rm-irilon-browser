@@ -152,6 +152,43 @@ func mergeBookmarks(base, local, remote []BookmarkRecord, maxID uint32,
 	for _, r := range remote {
 		remoteByID[r.ID] = r
 	}
+	// Fresh-state / accidental-loss safeguard: if the local store has never
+	// been edited since it was last synced (Modified == 0) and shares no
+	// matching records with base, treat it as a fresh install and adopt the
+	// remote bookmarks instead of uploading local defaults or deletions. If it
+	// only matches part of base, refuse to propagate the missing records as
+	// deletions.
+	if len(baseByID) > 0 && len(remoteByID) > 0 && localModified == 0 {
+		overlap := 0
+		// Count local records that logically match a base record.
+		for _, l := range local {
+			b, ok := baseByID[l.ID]
+			if !ok {
+				continue
+			}
+			if b.URL != "" || l.URL != "" {
+				if b.URL == l.URL {
+					overlap++
+				}
+			} else if b.Title == l.Title {
+				overlap++
+			}
+		}
+		if overlap == 0 {
+			adopted := make([]BookmarkRecord, len(remote))
+			copy(adopted, remote)
+			max := maxID
+			for _, r := range adopted {
+				if r.ID > max {
+					max = r.ID
+				}
+			}
+			return adopted, max, remoteModified, false, nil
+		}
+		if overlap < len(baseByID) {
+			return nil, newMaxID, 0, false, fmt.Errorf("local bookmark store lost synced records without a recorded local change; refusing to upload deletions")
+		}
+	}
 
 	// Copy local records and resolve ID collisions where both sides created
 	// different bookmarks with the same numeric ID since the last sync.

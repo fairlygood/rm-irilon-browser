@@ -475,6 +475,9 @@ Rectangle {
         onSyncNowRequested: {
             endpoint.sendMessage(903, "{}") // SYNC_NOW
         }
+        onTrustSyncServer: {
+            endpoint.sendMessage(905, "{}") // SYNC_TRUST_SERVER
+        }
         onEditBookmarkRequested: (bookmark) => {
             bookmarkEditDialog.openFor(bookmark, mainWindow.bookmarks)
         }

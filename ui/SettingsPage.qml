@@ -36,6 +36,7 @@ Rectangle {
     signal requestAssociationList()
     signal requestSyncStatus()
     signal syncNow()
+    signal trustSyncServer()
     signal saveSettings(var settings)
 
     function unloading() {
@@ -93,6 +94,8 @@ Rectangle {
             return "Syncing..."
         if (!st.serverValid && st.server && st.server.length > 0)
             return "Server URL error: " + (st.serverError || "invalid")
+        if (st.untrustedFingerprint && st.untrustedFingerprint.length > 0)
+            return "Server certificate not trusted yet:\n" + st.untrustedFingerprint + "\nTap Trust Server to accept it."
         if (state.lastError && state.lastError.length > 0)
             return "Last error: " + state.lastError
         if (state.lastSync && state.lastSync.length > 0) {
@@ -1026,6 +1029,45 @@ Rectangle {
                                     saveSettings(settings)
                                     syncServerField.focus = false
                                     syncNow()
+                                }
+                            }
+
+                            Button {
+                                id: syncTrustButton
+                                visible: !!(settingsPage.syncStatus && settingsPage.syncStatus.untrustedFingerprint)
+                                text: "Trust Server"
+                                font.family: "Maple Mono"
+                                font.pixelSize: Math.round(14 * scaleFactor)
+                                padding: 10 * scaleFactor
+                                leftPadding: 20 * scaleFactor
+                                rightPadding: 20 * scaleFactor
+                                implicitHeight: 36 * scaleFactor
+                                background: Rectangle {
+                                    color: syncTrustButton.pressed ? "#000000" : "#ffffff"
+                                    border.color: "#000000"
+                                    border.width: 2
+                                }
+                                contentItem: Text {
+                                    text: syncTrustButton.text
+                                    font: syncTrustButton.font
+                                    color: syncTrustButton.pressed ? "#ffffff" : "#000000"
+                                    horizontalAlignment: Text.AlignHCenter
+                                    verticalAlignment: Text.AlignVCenter
+                                }
+                                onClicked: {
+                                    settingsPage.syncServer = syncServerField.text.trim()
+                                    var settings = {
+                                        "homepage": homepageField.text,
+                                        "padding": parseInt(paddingField.text) || 60,
+                                        "textSize": parseInt(textSizeField.text) || 18,
+                                        "proxyUrl": proxyUrlField.text,
+                                        "proxyPort": parseInt(proxyPortField.text) || 0,
+                                        "syncEnabled": settingsPage.syncEnabled,
+                                        "syncServer": settingsPage.syncServer
+                                    }
+                                    saveSettings(settings)
+                                    syncServerField.focus = false
+                                    trustSyncServer()
                                 }
                             }
 

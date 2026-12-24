@@ -156,9 +156,54 @@ func (s *BookmarkStore) saveLocked(bf bookmarksFile) error {
 // wireBookmarks converts stored records to the frontend shape, including
 // folder records (empty URL, IsFolder=true) so the bookmarks page can build
 // an expandable tree. Parent/Order are included for that tree.
+func hasTrashTag(tags string) bool {
+	for _, tag := range strings.Fields(tags) {
+		if tag == ".trash" {
+			return true
+		}
+	}
+	return false
+}
+
+// wireBookmarks converts stored records to the frontend shape, including
+// folder records (empty URL, IsFolder=true) so the bookmarks page can build
+// an expandable tree. Records in Lagrange's trash (.trash tag, or children of
+// a trashed folder) are kept in the store but hidden from the UI list.
 func wireBookmarks(records []BookmarkRecord) []Bookmark {
+	byID := make(map[uint32]BookmarkRecord, len(records))
+	for _, rec := range records {
+		byID[rec.ID] = rec
+	}
+	hidden := make(map[uint32]bool)
+	for _, rec := range records {
+		if !hasTrashTag(rec.Tags) {
+			continue
+		}
+		hidden[rec.ID] = true
+	}
+	// A record whose ancestor is trashed is hidden too.
+	for _, rec := range records {
+		if hidden[rec.ID] {
+			continue
+		}
+		cur := rec
+		for steps := 0; cur.Parent != 0 && steps <= len(records); steps++ {
+			if hidden[cur.Parent] {
+				hidden[rec.ID] = true
+				break
+			}
+			parent, ok := byID[cur.Parent]
+			if !ok {
+				break
+			}
+			cur = parent
+		}
+	}
 	out := make([]Bookmark, 0, len(records))
 	for _, rec := range records {
+		if hidden[rec.ID] {
+			continue
+		}
 		date := ""
 		if rec.Created > 0 {
 			date = time.Unix(rec.Created, 0).UTC().Format(time.RFC3339)

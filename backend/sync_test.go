@@ -126,6 +126,7 @@ func encryptSyncDataForTest(t *testing.T, plain, seed []byte) []byte {
 type fakeSyncServer struct {
 	ln              net.Listener
 	tlsCert         tls.Certificate
+	fp              string
 	mu              sync.Mutex
 	gen             uint64
 	wire            []byte
@@ -150,7 +151,7 @@ func newFakeSyncServer(t *testing.T, id testIdentity) *fakeSyncServer {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	s := &fakeSyncServer{ln: ln, tlsCert: cert}
+	s := &fakeSyncServer{ln: ln, tlsCert: cert, fp: id.fp}
 	t.Cleanup(func() { s.ln.Close() })
 	go s.serve()
 	return s
@@ -336,6 +337,9 @@ func setupSyncTest(t *testing.T) (configDir string, sm *SettingsManager, bm *Boo
 	}
 	serverID := makeTestIdentity(t, "sync.test", 2, time.Now().Add(24*time.Hour))
 	server = newFakeSyncServer(t, serverID)
+	if err := kh.Trust("sync "+server.ln.Addr().String(), server.fp); err != nil {
+		t.Fatalf("trust test server: %v", err)
+	}
 	settings, _ := sm.LoadSettings()
 	settings.SyncEnabled = true
 	settings.SyncServer = server.URL()
@@ -848,7 +852,7 @@ func decodeServerArchive(t *testing.T, server *fakeSyncServer, id testIdentity) 
 }
 
 func TestTwoWayUploadsLocalAddEditAndDelete(t *testing.T) {
-	_, _, bm, _, _, syncer, id, server := setupSyncTest(t)
+	configDir, _, bm, _, _, syncer, id, server := setupSyncTest(t)
 	initial := makeSyncArchive(t, 2, map[string][]byte{
 		"bookmarks.ini": []byte("[10]\nurl = \"gemini://a.example/\"\ntitle = \"A\"\ncreated = 1\n\n[11]\nurl = \"gemini://b.example/\"\ntitle = \"B\"\ncreated = 2\n\n[12]\ntitle = \"Folder\"\ncreated = 3\n"),
 	})
@@ -907,6 +911,15 @@ func TestTwoWayUploadsLocalAddEditAndDelete(t *testing.T) {
 	}
 	if server.uploadCount() != uploadsNow {
 		t.Errorf("follow-up sync uploaded unexpectedly")
+	}
+	// Previous copies are kept for manual rollback.
+	for _, p := range []string{
+		filepath.Join(configDir, "bookmarks.json.prev"),
+		filepath.Join(configDir, "sync", "base.zip.prev"),
+	} {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("backup %s missing: %v", p, err)
+		}
 	}
 }
 
@@ -1041,7 +1054,7 @@ func TestMergeBookmarksUnit(t *testing.T) {
 	// Orphaned child: remote deletes folder, local keeps it.
 	local2 := []BookmarkRecord{{ID: 3, Title: "Folder", Created: 30}, {ID: 4, URL: "gemini://four/", Title: "Four", Parent: 3, Created: 40}}
 	remote2 := []BookmarkRecord{{ID: 4, URL: "gemini://four/", Title: "Four", Parent: 3, Created: 40}}
-	merged2, _, _, _, err := mergeBookmarks(base[:4], local2, remote2, 4, 0, 0)
+	merged2, _, _, _, err := mergeBookmarks(base[:4], local2, remote2, 4, 100, 100)
 	if err != nil {
 		t.Fatalf("merge2: %v", err)
 	}
@@ -1057,5 +1070,128 @@ func TestMergeBookmarksUnit(t *testing.T) {
 	// Empty local store with no recorded local change must be refused.
 	if _, _, _, _, err := mergeBookmarks(base, nil, base, 5, 0, 100); err == nil {
 		t.Errorf("empty store safeguard did not trigger")
+	}
+}
+
+func TestMergeFreshStateAndPartialLossGuards(t *testing.T) {
+	base := []BookmarkRecord{
+		{ID: 1, URL: "gemini://a/", Title: "A", Created: 1},
+		{ID: 2, URL: "gemini://b/", Title: "B", Created: 2},
+	}
+	remote := base
+	// Fresh install: default bookmarks (unrelated) and no local edits recorded.
+	freshLocal := []BookmarkRecord{
+		{ID: 1, URL: "gemini://bbs.geminispace.org", Title: "BBS", Created: 99},
+		{ID: 2, URL: "gemini://kennedy.gemi.dev", Title: "Kennedy", Created: 99},
+	}
+	merged, _, _, changed, err := mergeBookmarks(base, freshLocal, remote, 2, 0, 1700000000)
+	if err != nil {
+		t.Fatalf("fresh state merge: %v", err)
+	}
+	if changed {
+		t.Errorf("fresh state should adopt remote without upload")
+	}
+	if len(merged) != len(remote) {
+		t.Errorf("fresh state merged = %+v, want remote only", merged)
+	}
+	// Partial local loss without a recorded local change is refused.
+	partialLocal := []BookmarkRecord{{ID: 1, URL: "gemini://a/", Title: "A", Created: 1}}
+	if _, _, _, _, err := mergeBookmarks(base, partialLocal, remote, 2, 0, 1700000000); err == nil {
+		t.Errorf("partial loss without local change was not refused")
+	}
+	// With a recorded local change, deletions are legitimate.
+	if _, _, _, _, err := mergeBookmarks(base, partialLocal, remote, 2, 1700000001, 1700000000); err != nil {
+		t.Errorf("legitimate local deletion refused: %v", err)
+	}
+}
+
+func TestWireBookmarksHidesTrash(t *testing.T) {
+	records := []BookmarkRecord{
+		{ID: 1, URL: "gemini://keep/", Title: "Keep", Tags: ".usericon"},
+		{ID: 2, URL: "gemini://trash/", Title: "Trashed", Tags: ".trash"},
+		{ID: 3, Title: "Trashed Folder", Tags: ".trash"},
+		{ID: 4, URL: "gemini://child/", Title: "Child of trash", Parent: 3},
+		{ID: 5, Title: "Folder"},
+		{ID: 6, URL: "gemini://child2/", Title: "Visible child", Parent: 5},
+	}
+	list := wireBookmarks(records)
+	urls := map[string]bool{}
+	for _, b := range list {
+		urls[b.URL] = true
+	}
+	if urls["gemini://trash/"] || urls["gemini://child/"] || urls[""] {
+		// empty URL is allowed only for non-trashed folder 5
+		for _, b := range list {
+			if b.ID == 5 {
+				if !b.IsFolder {
+					t.Errorf("visible folder not folder: %+v", b)
+				}
+				goto folderChecked
+			}
+		}
+		t.Errorf("trash/invalid records leaked into UI list: %+v", list)
+	}
+folderChecked:
+	if !urls["gemini://keep/"] || !urls["gemini://child2/"] {
+		t.Errorf("visible bookmarks missing: %+v", list)
+	}
+	for _, b := range list {
+		if b.ID == 2 || b.ID == 3 || b.ID == 4 {
+			t.Errorf("trash record shown in UI: %+v", b)
+		}
+	}
+}
+
+func TestSyncRequiresExplicitTrust(t *testing.T) {
+	setupHome(t)
+	sm, err := NewSettingsManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm, err := NewCertificateManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bm, err := NewBookmarkStore(cm.certDir, sm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kh := NewKnownHosts(filepath.Join(cm.certDir, "known_hosts.json"))
+	clientID := makeTestIdentity(t, "Sync Identity", 1, time.Now().Add(24*time.Hour))
+	if err := os.WriteFile(filepath.Join(cm.certDir, syncIdentityFileName), append(append([]byte{}, clientID.certPEM...), clientID.keyPEM...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	server := newFakeSyncServer(t, makeTestIdentity(t, "sync.test", 2, time.Now().Add(24*time.Hour)))
+	archive := makeSyncArchive(t, 2, map[string][]byte{
+		"bookmarks.ini": []byte("[1]\nurl = \"gemini://a.example/\"\ntitle = \"A\"\ncreated = 1\n"),
+	})
+	server.setArchive(1, encryptSyncDataForTest(t, archive, clientID.seed))
+	settings, _ := sm.LoadSettings()
+	settings.SyncEnabled = true
+	settings.SyncServer = server.URL()
+	if err := sm.SaveSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	syncer := NewSyncManager(cm.certDir, sm, bm, cm, kh)
+
+	status, err := syncer.Sync()
+	if err == nil || !strings.Contains(err.Error(), "not trusted") {
+		t.Fatalf("first sync error = %v, want untrusted", err)
+	}
+	if status.UntrustedFingerprint != server.fp {
+		t.Errorf("untrusted fingerprint = %q, want %q", status.UntrustedFingerprint, server.fp)
+	}
+	if server.requestCount() != 0 {
+		t.Errorf("data was requested before trust")
+	}
+	if err := syncer.TrustPendingServer(); err != nil {
+		t.Fatalf("trust: %v", err)
+	}
+	if _, err := syncer.Sync(); err != nil {
+		t.Fatalf("sync after trust: %v", err)
+	}
+	stored, _ := kh.Get("sync " + server.ln.Addr().String())
+	if stored != server.fp {
+		t.Errorf("pinned fingerprint = %q, want %q", stored, server.fp)
 	}
 }

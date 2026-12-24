@@ -30,6 +30,7 @@ Rectangle {
     signal syncStatusRequested()
     signal syncNowRequested()
     signal editBookmarkRequested(var bookmark)
+    signal trustSyncServer()
 
     function unloading() {
     }
@@ -144,6 +145,9 @@ Rectangle {
         }
         onSyncNow: {
             syncNowRequested()
+        }
+        onTrustSyncServer: {
+            trustSyncServer()
         }
     }
 

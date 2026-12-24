@@ -8,9 +8,19 @@ tablets.
 ## Features
 
 - Gemini and Gopher browsing
-- Bookmarks, history and offline page cache
+- Bookmarks with folders, history and offline page cache
+- Lagrange sync (bookmarks and identities)
 - Client certificates
 - Inline images
+
+## Sync
+
+Bookmarks and identities can be synced both ways with a Lagrange sync server:
+
+1. Export your sync identity from Lagrange and copy it to `~/.config/irilon/sync-identity.pem`.
+2. In Settings → Sync, enter the `gemini://` server URL and enable sync.
+
+Confirm the server certificate fingerprint on first use.
 
 ## Requirements
 
