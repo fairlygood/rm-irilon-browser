@@ -354,10 +354,16 @@ Rectangle {
                     }
                 } else if (type === 301) {  // BOOKMARK_RESPONSE
                     var response = JSON.parse(contents)
-                    if (response.success && response.bookmarks !== undefined) {
+                    if (response.bookmarks !== undefined && response.bookmarks !== null) {
+                        // Update from the backend even on failure: the bookmark
+                        // icon is derived from this list, so an optimistic
+                        // toggle that failed must be reverted.
                         bookmarks = response.bookmarks
                         // Update the BookmarksPage if it's visible
                         browserWindow.updateBookmarksPage(response.bookmarks)
+                    } else if (!response.success) {
+                        // Some error paths carry no list; ask for the current one.
+                        endpoint.sendMessage(203, "{}") // BOOKMARK_LIST
                     }
                 } else if (type === 703) {  // SETTINGS_RESPONSE
                     try {

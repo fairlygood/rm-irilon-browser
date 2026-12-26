@@ -1556,3 +1556,72 @@ func TestSyncUploadsVisitedReadState(t *testing.T) {
 		t.Errorf("visitedTimes = %+v", times)
 	}
 }
+
+func TestAddRestoresTrashedBookmark(t *testing.T) {
+	setupHome(t)
+	sm, _ := NewSettingsManager()
+	cm, _ := NewCertificateManager()
+	bm, err := NewBookmarkStore(cm.certDir, sm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records := []BookmarkRecord{
+		{ID: 10, Title: "Deleted folder", Tags: ".trash", Order: 1, Source: bookmarkSourceSync},
+		{ID: 11, URL: "gemini://child.example/", Title: "Old child", Parent: 10, Order: 1, Source: bookmarkSourceSync},
+		{ID: 12, URL: "gemini://tagged.example/", Title: "Old tagged", Tags: ".trash .demo", Order: 2, Source: bookmarkSourceSync},
+	}
+	if _, err := bm.ApplySynced(records, 12, 0, 1800000000); err != nil {
+		t.Fatal(err)
+	}
+	visible, err := bm.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range visible {
+		if b.URL == "gemini://child.example/" || b.URL == "gemini://tagged.example/" {
+			t.Fatalf("trashed bookmark leaked into list: %+v", b)
+		}
+	}
+
+	// Bookmarking a page whose old record is trashed restores it instead of
+	// failing with "already exists".
+	restored, err := bm.Add("New tagged title", "gemini://tagged.example/")
+	if err != nil {
+		t.Fatalf("add over trashed record: %v", err)
+	}
+	found := false
+	for _, b := range restored {
+		if b.URL == "gemini://tagged.example/" {
+			found = true
+			if b.Title != "New tagged title" || hasTrashTag(b.Tags) || !hasTag(b.Tags, ".demo") {
+				t.Errorf("restored record = %+v", b)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("restored bookmark not visible: %+v", restored)
+	}
+
+	// A child of a trashed folder is restored at the top level.
+	restored, err = bm.Add("Restored child", "gemini://child.example/")
+	if err != nil {
+		t.Fatalf("add over trashed child: %v", err)
+	}
+	found = false
+	for _, b := range restored {
+		if b.URL == "gemini://child.example/" {
+			found = true
+			if b.Parent != 0 || b.Title != "Restored child" {
+				t.Errorf("restored child = %+v", b)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("restored child not visible: %+v", restored)
+	}
+
+	// A visible duplicate must still be rejected.
+	if _, err := bm.Add("Again", "gemini://tagged.example/"); err == nil {
+		t.Errorf("adding a visible duplicate should fail")
+	}
+}

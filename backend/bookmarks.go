@@ -169,17 +169,16 @@ func hasTrashTag(tags string) bool {
 // folder records (empty URL, IsFolder=true) so the bookmarks page can build
 // an expandable tree. Records in Lagrange's trash (.trash tag, or children of
 // a trashed folder) are kept in the store but hidden from the UI list.
-func wireBookmarks(records []BookmarkRecord) []Bookmark {
+func hiddenBookmarkIDs(records []BookmarkRecord) map[uint32]bool {
 	byID := make(map[uint32]BookmarkRecord, len(records))
 	for _, rec := range records {
 		byID[rec.ID] = rec
 	}
 	hidden := make(map[uint32]bool)
 	for _, rec := range records {
-		if !hasTrashTag(rec.Tags) {
-			continue
+		if hasTrashTag(rec.Tags) {
+			hidden[rec.ID] = true
 		}
-		hidden[rec.ID] = true
 	}
 	// A record whose ancestor is trashed is hidden too.
 	for _, rec := range records {
@@ -199,6 +198,11 @@ func wireBookmarks(records []BookmarkRecord) []Bookmark {
 			cur = parent
 		}
 	}
+	return hidden
+}
+
+func wireBookmarks(records []BookmarkRecord) []Bookmark {
+	hidden := hiddenBookmarkIDs(records)
 	out := make([]Bookmark, 0, len(records))
 	for _, rec := range records {
 		if hidden[rec.ID] {
@@ -258,10 +262,36 @@ func (s *BookmarkStore) Add(title, rawURL string) ([]Bookmark, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, rec := range bf.Bookmarks {
-		if rec.URL == rawURL {
+	hidden := hiddenBookmarkIDs(bf.Bookmarks)
+	for i := range bf.Bookmarks {
+		rec := &bf.Bookmarks[i]
+		if rec.URL != rawURL {
+			continue
+		}
+		if !hidden[rec.ID] {
 			return nil, fmt.Errorf("bookmark already exists for URL: %s", rawURL)
 		}
+		// A deleted (trashed) record still occupies the URL. Bookmarking the
+		// page again restores that record instead of leaving it hidden and
+		// failing with "already exists".
+		kept := make([]string, 0, 4)
+		for _, tag := range strings.Fields(rec.Tags) {
+			if tag != ".trash" {
+				kept = append(kept, tag)
+			}
+		}
+		rec.Tags = strings.Join(kept, " ")
+		if rec.Parent != 0 && hidden[rec.Parent] {
+			rec.Parent = 0
+		}
+		if t := strings.TrimSpace(title); t != "" {
+			rec.Title = t
+		}
+		bf.Modified = time.Now().Unix()
+		if err := s.saveLocked(bf); err != nil {
+			return nil, err
+		}
+		return wireBookmarks(bf.Bookmarks), nil
 	}
 	nextID := bf.MaxBookmarkID + 1
 	for _, rec := range bf.Bookmarks {
